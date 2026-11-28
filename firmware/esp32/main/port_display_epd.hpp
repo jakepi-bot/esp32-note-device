@@ -107,6 +107,15 @@ class EpdDisplay final : public hg::Display {
   bool pwr_on_level_ = true;
   bool powered_ = true;
   int full_every_ = 10;  // the .cpp's kFullEvery; the console can move it
+  // Temporary energy instrumentation (build flag CONFIG_HG_EPD_ENERGY_LOG):
+  // cumulative per-refresh counters and per-refresh markers for the mAh
+  // measurement card. Strictly additive; no refresh behaviour changes.
+  std::atomic<uint32_t> epd_refresh_count_{0};
+  std::atomic<uint32_t> epd_rows_driven_total_{0};
+  std::atomic<uint32_t> epd_drive_ms_total_{0};
+  int last_refresh_rows_{0};
+  int64_t last_refresh_ms_{0};
+  bool last_refresh_full_{false};
 };
 
 }  // namespace hgp

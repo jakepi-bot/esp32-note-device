@@ -364,19 +364,17 @@ void Wifi::radio_off() {
   // as 1.10 wakes a second and pinned the longest sleep at exactly 1000 ms.
   // Nothing marshals to the tcpip thread while the radio is closed, so parking it
   // stops the clock; radio_on resumes it before the driver starts.
-  // Parking the netstack is enough to stop its clock; tearing the driver down as
-  // well is NOT safe here (two hangs on the bench 2026-11-28: deinit marshals to
-  // the tcpip thread, and a re-init while a window joins left the console silent).
-  // The PHY's own idle current is a separate question from the wake rate.
-  if (TaskHandle_t net = xTaskGetHandle("tcpip")) vTaskSuspend(net);
+  // Do NOT park the netstack here. Suspending the tcpip thread deadlocks the app
+  // task the moment anything marshals to it: the device answers `gadget>` on the
+  // console but never runs another command (seen on the unit 2026-11-28, twice -
+  // once with esp_wifi_deinit alongside). lwIP's 1 s ARP timer costs a wake a
+  // second and stays until there is a way to stop it that does not block.  
   ESP_LOGI("hg.wifi", "radio off: the station is stopped, no association is held");
 }
 
 // The window's other half: start the station and join the first saved network.
 // A join that fails is retried by the port's own clock while the window lasts.
 void Wifi::radio_on() {
-  // The window needs the netstack back before the driver starts.
-  if (TaskHandle_t net = xTaskGetHandle("tcpip")) vTaskResume(net);
   if (!started_) {
     if (esp_wifi_start() != ESP_OK) {
       ESP_LOGW("hg.wifi", "the station did not start: the window has no network");

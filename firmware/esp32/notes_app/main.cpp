@@ -30,6 +30,7 @@
 #include "esp_sleep.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "esp_phy_init.h"
 #include "lwip/timeouts.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
@@ -810,6 +811,17 @@ std::string console_line(std::string_view line) {
     vTaskGetRunTimeStats(stats);
     std::printf("%s", stats);
     return "@ok tasks dumped above";
+  }
+  if (line == "phydown") {
+    // Bench probe: after esp_wifi_init the PHY stays powered until reboot - stop
+    // the station does not release it - and a live RF block is tens of milliamps
+    // on the cell. This drops the Wi-Fi reference without touching the driver.
+    esp_phy_disable(PHY_MODEM_WIFI);
+    return "@ok phy: wi-fi reference dropped";
+  }
+  if (line == "phyup") {
+    esp_phy_enable(PHY_MODEM_WIFI);
+    return "@ok phy: wi-fi reference restored";
   }
   if (line == "wifideinit") {
     // Bench probe for the 1 s timer that survives `wifi closed`: esp_wifi_stop()

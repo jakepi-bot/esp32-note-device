@@ -1067,6 +1067,8 @@ class Wifi {
   bool static_ip_ = false;  // DHCP stopped for a reused lease (CONFIG_HG_WIFI_REUSE_IP)
   std::string ssid_, password_;  // what the station is configured for
   bool started_ = false;         // the station is up (radio_off stops it)
+  bool driver_ready_ = false;    // esp_wifi_init has run and not been deinit'd
+  bool driver_init();            // (re)initialise the driver; the PHY powers up here
   bool link_up_ = false, scanning_ = false;
   // The association's last transition has been applied (retry backoff, the
   // saved-network order). Both the event handler and the pass can report the

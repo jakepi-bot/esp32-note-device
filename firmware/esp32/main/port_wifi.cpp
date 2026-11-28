@@ -28,13 +28,8 @@ void Wifi::begin(NvsStorage& storage) {
   ESP_ERROR_CHECK(esp_event_loop_create_default());
   esp_netif_create_default_wifi_sta();
   esp_netif_create_default_wifi_ap();
-  wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
-  ESP_ERROR_CHECK(esp_wifi_init(&init));
-  // Credentials remain in our NVS store until a phone setup succeeds.
-  ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
   ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &Wifi::on_event, this));
   ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &Wifi::on_event, this));
-  ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
   // The driver logs "Haven't to connect to a suitable AP now!" once per internal
   // reconnect, five times a second, and on the UART console that flood starved
   // every console answer (2026-11-22: `wifi-set` produced no reply at all). Its
@@ -44,8 +39,30 @@ void Wifi::begin(NvsStorage& storage) {
 #if CONFIG_PM_ENABLE
   if (esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "hg-wifi-join", &attempt_lock_) != ESP_OK) attempt_lock_ = nullptr;
 #endif
-  ESP_ERROR_CHECK(esp_wifi_start());
-  started_ = true;
+  if (driver_init()) {
+    ESP_ERROR_CHECK(esp_wifi_start());
+    started_ = true;
+  }
+}
+
+// The driver, and with it the PHY. esp_wifi_stop() stops the station but leaves the
+// radio block powered, and that idles at tens of milliamps on the cell - the
+// difference between a day and a few hours on a 320 mAh cell. radio_off() deinits
+// the driver and this brings it back for the next window. The event handlers are
+// registered once in begin(), against the default loop, which outlives the driver.
+bool Wifi::driver_init() {
+  if (driver_ready_) return true;
+  wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
+  if (esp_wifi_init(&init) != ESP_OK) {
+    ESP_LOGW("hg.wifi", "the driver did not initialise");
+    return false;
+  }
+  // Credentials remain in our NVS store until a phone setup succeeds.
+  ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
+  ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+  esp_log_level_set("wifi", ESP_LOG_ERROR);
+  driver_ready_ = true;
+  return true;
 }
 
 void Wifi::hold_while_attempting() {
@@ -341,12 +358,25 @@ void Wifi::radio_off() {
   }
   started_ = false;
   hold_while_attempting();
+  // lwIP's cyclic timers are started by lwip_init() and never stop: the ARP one
+  // re-arms every 1000 ms (timeouts.c), the TCP one every 250. With the station
+  // stopped and no socket open they still wake the chip, which on the cell showed
+  // as 1.10 wakes a second and pinned the longest sleep at exactly 1000 ms.
+  // Nothing marshals to the tcpip thread while the radio is closed, so parking it
+  // stops the clock; radio_on resumes it before the driver starts.
+  // Parking the netstack is enough to stop its clock; tearing the driver down as
+  // well is NOT safe here (two hangs on the bench 2026-11-28: deinit marshals to
+  // the tcpip thread, and a re-init while a window joins left the console silent).
+  // The PHY's own idle current is a separate question from the wake rate.
+  if (TaskHandle_t net = xTaskGetHandle("tcpip")) vTaskSuspend(net);
   ESP_LOGI("hg.wifi", "radio off: the station is stopped, no association is held");
 }
 
 // The window's other half: start the station and join the first saved network.
 // A join that fails is retried by the port's own clock while the window lasts.
 void Wifi::radio_on() {
+  // The window needs the netstack back before the driver starts.
+  if (TaskHandle_t net = xTaskGetHandle("tcpip")) vTaskResume(net);
   if (!started_) {
     if (esp_wifi_start() != ESP_OK) {
       ESP_LOGW("hg.wifi", "the station did not start: the window has no network");

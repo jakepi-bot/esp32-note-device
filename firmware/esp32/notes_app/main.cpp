@@ -790,6 +790,19 @@ std::string console_line(std::string_view line) {
     }
     return "@ok memory dumped above";
   }
+  if (line == "tasks") {
+    // Every task and its accumulated CPU time: a device that wakes once a second
+    // while its own loop waits ten gives the waker away by what it burns.
+    static char list[1600];
+    std::printf("\n--- tasks ---\n");
+    vTaskList(list);
+    std::printf("%s", list);
+    static char stats[1600];
+    std::printf("\n--- cpu time ---\n");
+    vTaskGetRunTimeStats(stats);
+    std::printf("%s", stats);
+    return "@ok tasks dumped above";
+  }
   if (line == "wifideinit") {
     // Bench probe for the 1 s timer that survives `wifi closed`: esp_wifi_stop()
     // leaves the driver's own timers armed, so tear the driver down and dump again.

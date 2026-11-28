@@ -218,6 +218,9 @@ bool g_virtual_boot = false, g_virtual_pwr = false;
 // consumes it on the next pass, so a scripted press wakes idle exactly like a
 // real one.
 bool g_key_while_idle = false;
+// Light sleep the loop itself took (microseconds), reported once a minute by the
+// power log: esp_pm no longer sleeps on its own, so its counters stay at zero.
+uint64_t g_manual_sleep_us = 0;
 esp_pm_lock_handle_t g_key_awake = nullptr;  // held while a key is down
 uint32_t g_keys_ready_ms = 0;  // no press counts before this (boot, power change)
 bool g_keys_locked = false;    // a key is being ignored until it is released
@@ -248,7 +251,12 @@ void apply_power_management(bool on_cable) {
 #if defined(HG_BENCH_LIGHT_SLEEP)
   may_sleep = hgp::board_config().light_sleep;
 #endif
-  pm.light_sleep_enable = may_sleep;
+  // Automatic light sleep stays OFF even on the cell: it chops every idle wait
+  // into whatever the shortest task deadline is (lwIP keeps 1000 ms armed from
+  // lwip_init until reboot), and the loop below takes one deliberate sleep of its
+  // own length instead. CPU frequency scaling still applies.
+  (void)may_sleep;
+  pm.light_sleep_enable = false;
   if (esp_pm_configure(&pm) != ESP_OK) {
     ESP_LOGW(TAG, "power management unavailable; the CPU stays at full speed");
     return;
@@ -1213,7 +1221,32 @@ extern "C" void app_main(void) {
                             : g_ui.idle()    ? kIdleWaitMs
                             : g_runtime.busy(g_system.now_ms()) ? 200
                                                                 : 2000;
-    if (hgp::events::receive(ev, pdMS_TO_TICKS(wait_ms))) {
+    // On the cell at rest, take one deliberate sleep instead of a timed wait.
+    // esp_pm would otherwise chop this wait into ~1 s pieces: lwIP's ARP cyclic
+    // timer keeps a 1000 ms deadline armed from lwip_init until reboot, and IDF
+    // documents the teardown as "deinit of LwIP not supported" (esp_netif_deinit
+    // returns ESP_ERR_NOT_SUPPORTED), while suspending the tcpip thread deadlocked
+    // this app. Nothing on the stack has work while the radio is closed, so an RTC
+    // timer wake at the loop's own period costs one exit instead of ten. The
+    // touch controller's INT line is armed for a GPIO wake in port_touch, so a
+    // press still ends the sleep at once.
+    const bool deep_idle =
+#if defined(HG_BENCH_SLEEP_ON_CABLE)
+        wait_ms == kIdleWaitMs;  // bench: prove the sleep path without the cell
+#else
+        wait_ms == kIdleWaitMs && g_latch.external_power() == std::optional<bool>(false);
+#endif
+    bool got = false;
+    if (deep_idle) {
+      esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(kIdleWaitMs) * 1000);
+      const int64_t began_us = esp_timer_get_time();
+      esp_light_sleep_start();
+      g_manual_sleep_us += static_cast<uint64_t>(esp_timer_get_time() - began_us);
+      got = hgp::events::receive(ev, 0);
+    } else {
+      got = hgp::events::receive(ev, pdMS_TO_TICKS(wait_ms));
+    }
+    if (got) {
       do {
         // Only a finger ends idle. A console line is somebody at a bench too,
         // but counting it would mean a script polling `ui` keeps the panel powered
@@ -1295,9 +1328,11 @@ extern "C" void app_main(void) {
         static bool begun = false;
         if (!begun) { hgp::EspSystem::reset_light_sleep_exits(); begun = true; }
         const auto mix = hgp::EspSystem::light_sleep_wakes();
+        const unsigned long long manual_ms = static_cast<unsigned long long>(g_manual_sleep_us / 1000);
+        g_manual_sleep_us = 0;
         std::fprintf(f,
-                     "%lu usb=%d slept=%lu asleep=%lu shortest=%lu longest=%lu w_timer=%lu w_gpio=%lu %s\n",
-                     static_cast<unsigned long>(now / 1000), usb ? 1 : 0,
+                     "%lu usb=%d msleep=%llu slept=%lu asleep=%lu shortest=%lu longest=%lu w_timer=%lu w_gpio=%lu %s\n",
+                     static_cast<unsigned long>(now / 1000), usb ? 1 : 0, manual_ms,
                      static_cast<unsigned long>(hgp::EspSystem::slept_ms_total()),
                      static_cast<unsigned long>(mix.asleep_ms), static_cast<unsigned long>(mix.shortest_ms),
                      static_cast<unsigned long>(mix.longest_ms), static_cast<unsigned long>(mix.timer),

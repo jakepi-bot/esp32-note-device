@@ -176,3 +176,33 @@ something other than the CPU waking.
 
 The A/B run itself will price the codec's current draw; if the closed phases
 prove cheap, the next question is what the codec does when it reopens.
+
+## What the resting device does now (2026-11-29)
+
+Jake's behaviour, implemented and measured on the unit: 60 s without a finger paints the
+sleep face (moon, `ASLEEP`, `PRESS BOOT`), closes the speaker codec, drops the panel rail
+and sleeps a whole minute at a time; the press that ends it is the wake, and the next
+press records on a microphone that came back while the panel did its 2.1 s full refresh.
+
+The A/B that decided it (`abtest on`, 15-minute phases, `ab=` on `hg-power.log`, unit on
+the cell, nothing touched):
+
+| phase | codec | drain |
+|---|---|---|
+| 0 | open (the old resting state) | -148, -135, -145 mV/h |
+| 1 | closed | +25, -17, +17 mV/h |
+
+`msleep` read 60001 in both phases, so the loop slept identically and the codec is the
+whole difference. Everything else on the board - SD, panel rail, expander, divider - sits
+inside that +/-25 mV/h noise. With the cell at 320 mAh and 24 h needing an average under
+13 mA, that is the whole budget.
+
+The costs that remain are per-event, not resting: a Wi-Fi upload window (seconds at
+100 mA+), a panel refresh (2.1 s full, 0.6 s partial) and the note path itself. Bluetooth
+is now a menu action only - `radio_note_saved()`/`radio_set_pending()` no longer open
+advertising windows, because an advertising radio stops light sleep outright.
+
+Two things a bench cannot prove and a finger must: that the wake press feels like one
+press (it is swallowed by design, `g_swallow_press`), and that the sleep face is legible
+on the glass - dump `screen`, wrap it as PBM and read it back, since the camera cannot
+resolve 6 px text.

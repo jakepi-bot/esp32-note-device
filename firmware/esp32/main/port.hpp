@@ -618,6 +618,14 @@ class CodecSpeaker final : public hg::AudioOut {
     can_power_down_ = true;
   }
   void power_down();
+  // Bench A/B only: close the codec regardless of the shared-codec guard, so one
+  // drain run can price the codec's idle bias without a rebuild. Never on a path a
+  // person can reach - the mic resets under it (the empty-note bug).
+  void force_power_down() {
+    if (!dev_ || !powered_) return;
+    esp_codec_dev_close(dev_);
+    powered_ = false;
+  }
   void power_up();
   // Silence the DAC while the device rests. The codec is shared with the
   // microphones and stays open, so a mute is the only thing that keeps a
@@ -928,6 +936,9 @@ class LatchPower final : public hg::Power {
   int latch_level();
   bool hold();
   int key_level() const;
+  // The raw charging pin, for the bench: external_power() ORs it with the USB-JTAG
+  // flag, which is false whenever the chip sleeps, and this says which one lied.
+  int charging_level() const;
 
  private:
   bool charging_signal() const;

@@ -112,6 +112,11 @@ bool LatchPower::charging_signal() const {
   return gpio_get_level(static_cast<gpio_num_t>(cfg_.charging)) == (cfg_.charging_active_high ? 1 : 0);
 }
 
+int LatchPower::charging_level() const {
+  if (cfg_.charging < 0) return -1;
+  return gpio_get_level(static_cast<gpio_num_t>(cfg_.charging));
+}
+
 std::optional<bool> LatchPower::external_power() {
   if (!cfg_.usb_external_power) return std::nullopt;
   return (cfg_.charging >= 0 && charging_signal()) || usb_serial_jtag_is_connected();

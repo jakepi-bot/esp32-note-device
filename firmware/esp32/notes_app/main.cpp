@@ -222,6 +222,10 @@ bool g_key_while_idle = false;
 // Light sleep the loop itself took (microseconds), reported once a minute by the
 // power log: esp_pm no longer sleeps on its own, so its counters stay at zero.
 uint64_t g_manual_sleep_us = 0;
+// Bench A/B (see `abtest`): -1 until the first phase is applied.
+bool g_ab_on = false;
+int g_ab_phase = -1;
+uint32_t g_ab_start_ms = 0;
 esp_pm_lock_handle_t g_key_awake = nullptr;  // held while a key is down
 uint32_t g_keys_ready_ms = 0;  // no press counts before this (boot, power change)
 bool g_keys_locked = false;    // a key is being ignored until it is released
@@ -812,6 +816,25 @@ std::string console_line(std::string_view line) {
     std::printf("%s", stats);
     return "@ok tasks dumped above";
   }
+  if (line.rfind("abtest", 0) == 0) {
+    // Phase 0: everything as the device rests. Phase 1: the speaker codec closed.
+    // Alternating 15-minute phases put both states in one drain run, so a 1.5 h
+    // window prices the codec's idle bias instead of guessing at it.
+    g_ab_on = line.find("off") == std::string_view::npos;
+    g_ab_start_ms = g_system.now_ms();
+    g_ab_phase = -1;
+    return g_ab_on ? "@ok ab test on: 15 min phases, codec closed on odd" : "@ok ab test off";
+  }
+  if (line == "cable") {
+    // The three answers `external_power()` is built from, separately: with 10 s
+    // sleeps the USB-JTAG flag is false almost always, so the charging pin is the
+    // only signal that can survive sleep - and it read low while the cell was
+    // charging 22% -> 53%.
+    char out[128];
+    std::snprintf(out, sizeof out, "@ok charging pin level=%d  external_power=%d",
+                  g_latch.charging_level(), g_latch.external_power().value_or(false) ? 1 : 0);
+    return out;
+  }
   if (line == "phydown") {
     // Bench probe: after esp_wifi_init the PHY stays powered until reboot - stop
     // the station does not release it - and a live RF block is tens of milliamps
@@ -1242,6 +1265,14 @@ extern "C" void app_main(void) {
     // timer wake at the loop's own period costs one exit instead of ten. The
     // touch controller's INT line is armed for a GPIO wake in port_touch, so a
     // press still ends the sleep at once.
+    if (g_ab_on) {
+      const int phase = static_cast<int>(((g_system.now_ms() - g_ab_start_ms) / 900000u) % 2u);
+      if (phase != g_ab_phase) {
+        g_ab_phase = phase;
+        if (phase == 1) g_codec_speaker.force_power_down();
+        else g_codec_speaker.power_up();
+      }
+    }
     const bool deep_idle =
 #if defined(HG_BENCH_SLEEP_ON_CABLE)
         wait_ms == kIdleWaitMs;  // bench: prove the sleep path without the cell
@@ -1254,6 +1285,14 @@ extern "C" void app_main(void) {
       const int64_t began_us = esp_timer_get_time();
       esp_light_sleep_start();
       g_manual_sleep_us += static_cast<uint64_t>(esp_timer_get_time() - began_us);
+      // Give the USB-JTAG flag a moment before the next pass decides to sleep again.
+      // This board has no charging pin (LatchPower reports level -1), so
+      // external_power() is ONLY usb_serial_jtag_is_connected() - and that reads
+      // false while the chip is asleep. Without this settle the device convinced
+      // itself it was on the cell for as long as the cable was plugged in (the log
+      // showed usb=0 straight through a 22% -> 53% charge), which is also why the
+      // console only appeared on some plug-ins.
+      vTaskDelay(pdMS_TO_TICKS(150));
       got = hgp::events::receive(ev, 0);
     } else {
       got = hgp::events::receive(ev, pdMS_TO_TICKS(wait_ms));
@@ -1343,12 +1382,12 @@ extern "C" void app_main(void) {
         const unsigned long long manual_ms = static_cast<unsigned long long>(g_manual_sleep_us / 1000);
         g_manual_sleep_us = 0;
         std::fprintf(f,
-                     "%lu usb=%d msleep=%llu slept=%lu asleep=%lu shortest=%lu longest=%lu w_timer=%lu w_gpio=%lu %s\n",
+                     "%lu usb=%d msleep=%llu slept=%lu asleep=%lu shortest=%lu longest=%lu w_timer=%lu w_gpio=%lu ab=%d %s\n",
                      static_cast<unsigned long>(now / 1000), usb ? 1 : 0, manual_ms,
                      static_cast<unsigned long>(hgp::EspSystem::slept_ms_total()),
                      static_cast<unsigned long>(mix.asleep_ms), static_cast<unsigned long>(mix.shortest_ms),
                      static_cast<unsigned long>(mix.longest_ms), static_cast<unsigned long>(mix.timer),
-                     static_cast<unsigned long>(mix.gpio), st.c_str());
+                     static_cast<unsigned long>(mix.gpio), g_ab_phase, st.c_str());
         std::fclose(f);
       }
     }

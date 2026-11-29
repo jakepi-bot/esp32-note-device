@@ -149,7 +149,7 @@ class NotesUi {
   // panel to take it (the latch cuts the rail after this returns). Only the key
   // path calls it: a console `poweroff` is already a person at a desk, and a
   // dead battery has nothing left to draw with.
-  void sleep_face();
+  void sleep_face(const char* line1 = nullptr, const char* line2 = nullptr);
   // The sleeping face is the last frame a power-off ever draws. The bench needs a
   // way back without a reboot, or the panel stops answering for the rest of the
   // session (2026-11-23).

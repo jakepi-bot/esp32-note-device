@@ -381,7 +381,11 @@ void NotesUi::idle(bool on) {
   if (!begun_) return;
   if (on) {
     if (asleep_) return;
-    asleep_ = true;
+    // Say so before the rail goes. The panel is bistable, so whatever was last
+    // on the glass is what a sleeping device shows - which used to be an old Home
+    // frame with a live-looking clock on it. The moon and one line cost one full
+    // refresh on the way down and nothing while asleep.
+    sleep_face(notesui::sleep::kIdleHint, notesui::sleep::kIdleHint2);
     if (ports_.display != nullptr) ports_.display->panel_power(false);
     return;
   }
@@ -401,7 +405,7 @@ void NotesUi::wake_from_sleep_face() {
   render(notesui::Refresh::Full);
 }
 
-void NotesUi::sleep_face() {
+void NotesUi::sleep_face(const char* line1, const char* line2) {
   if (!begun_ || ports_.display == nullptr) return;
   asleep_ = true;  // set first: no event between here and the flush may draw
   uint16_t* fb = ports_.display->framebuffer();
@@ -410,7 +414,7 @@ void NotesUi::sleep_face() {
   if (info.width == 0 || info.height == 0) return;
 
   hg::Canvas canvas(fb, info.width, info.height, info.swap_bytes);
-  notesui::draw_sleep(canvas);
+  notesui::draw_sleep(canvas, line1, line2);
   // The machine owns the class of every frame, this one included: full, so the
   // page the person was looking at does not ghost through the moon.
   const notesui::Outcome out = state_.app().sleep_face();

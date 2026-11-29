@@ -353,7 +353,7 @@ void about_face(hg::Canvas& c, const ScreenDraw& d) {
 // device that is still on. No band, no footer, no counts - nothing that could
 // be read as a live device. The moon and the 'zzz' are the motif; the one line
 // says what the panel is and how the device got here.
-void SleepFace(hg::Canvas& c) {
+void SleepFace(hg::Canvas& c, const char* line1, const char* line2) {
   c.fill_rect(0, 0, c.width(), c.height(), kPaper);
   const int moon_x = 54;   // 32 px wide, left of the zzz
   const int moon_y = 40;
@@ -364,8 +364,8 @@ void SleepFace(hg::Canvas& c) {
   // The body size, not the 6 px caption: this is the line that tells a person
   // the device is off and how to bring it back, and it was unreadable
   // (Jake, 2026-11-23).
-  draw_centred(c, 96, sleep::kHint, grid::kHero);
-  draw_centred(c, 124, sleep::kHint2, grid::kScale);
+  draw_centred(c, 96, line1 != nullptr ? line1 : sleep::kHint, grid::kHero);
+  draw_centred(c, 124, line2 != nullptr ? line2 : sleep::kHint2, grid::kScale);
 }
 
 }  // namespace
@@ -451,6 +451,6 @@ void draw(hg::Canvas& c, const ScreenDraw& d) {
   }
 }
 
-void draw_sleep(hg::Canvas& c) { SleepFace(c); }
+void draw_sleep(hg::Canvas& c, const char* line1, const char* line2) { SleepFace(c, line1, line2); }
 
 }  // namespace hgp::notesui

@@ -89,7 +89,11 @@ constexpr uint32_t kBootHoldMs = 2000;
 constexpr uint32_t kIdleEnterMs = 60000;
 // The loop's wait while idle: the key interrupt wakes it, so this only sets how
 // often the timers check in, and ten seconds is cheap against a 2 s heartbeat.
-constexpr uint32_t kIdleWaitMs = 10000;
+// An idle device sleeps a whole minute at a time. Ten seconds was six exits and
+// six 150 ms cable checks a minute for nothing; every exit costs the wake, the
+// crystal settling and the loop's own pass. A key still wakes it on its GPIO edge
+// in microseconds, so the person never waits for this timer.
+constexpr uint32_t kIdleWaitMs = 60000;
 constexpr uint32_t kPowerHoldMs = 1500;
 // A power source that changes under the firmware must not read as a finger on
 // PWR for this long: the sense line is part of the power circuit on this board.
@@ -223,6 +227,11 @@ bool g_key_while_idle = false;
 // power log: esp_pm no longer sleeps on its own, so its counters stay at zero.
 uint64_t g_manual_sleep_us = 0;
 // Bench A/B (see `abtest`): -1 until the first phase is applied.
+// Bench: `idle now` takes the battery's idle path while the cable supplies it, so
+// the sleep face and the codec close can be seen without unplugging.
+bool g_force_idle = false;
+// Set when a press ended the sleep: that press wakes, the next one acts.
+bool g_swallow_press = false;
 bool g_ab_on = false;
 int g_ab_phase = -1;
 uint32_t g_ab_start_ms = 0;
@@ -286,10 +295,17 @@ void apply_actions(const hgn::PathActions& act) {
     // it back rather than let it spin on the error path.
     if (!g_codec.release_idle()) g_codec_mic.set_suspended(false);
   }
-  if (act.power_down_codec) g_codec_speaker.power_down();
+  if (act.power_down_codec) {
+    // The whole idle drain: measured 135-148 mV/h open against flat closed.
+    ESP_LOGI(TAG, "idle: codec closed (the cell's one resting load)");
+    g_codec_speaker.power_down();
+  }
   if (act.restore_i2s) g_codec.restore_idle();
   if (act.resume_mic) g_codec_mic.set_suspended(false);
-  if (act.power_up_codec) g_codec_speaker.power_up();
+  if (act.power_up_codec) {
+    ESP_LOGI(TAG, "codec reopened: a press brought the sound back");
+    g_codec_speaker.power_up();
+  }
   if (act.rail_down) {
     g_ui.idle(true);
     g_runtime.set_idle(true);
@@ -825,6 +841,10 @@ std::string console_line(std::string_view line) {
     g_ab_phase = -1;
     return g_ab_on ? "@ok ab test on: 15 min phases, codec closed on odd" : "@ok ab test off";
   }
+  if (line == "idle now") {
+    g_force_idle = true;
+    return "@ok idle path taken (bench)";
+  }
   if (line == "cable") {
     // The three answers `external_power()` is built from, separately: with 10 s
     // sleeps the USB-JTAG flag is false almost always, so the charging pin is the
@@ -1085,7 +1105,14 @@ extern "C" void app_main(void) {
   // capture), the amplifier has an enable of its own, and the panel rail is ours.
   {
     hgn::PathCaps caps;
-    caps.codec_shared = board.codec.mic == hgp::MicCodec::Es8311 && board.codec.speaker == hgp::SpeakerCodec::Es8311;
+    // This board's microphone IS the ES8311, so the path's default is to keep the
+    // codec powered at rest and it never closes. Measured with the A/B: open costs
+    // 135-148 mV/h of the cell, closed is flat - the codec is the entire idle drain.
+    // It is closed at idle now, and a press reopens it before anything can read a
+    // microphone: restore_codec_for_press() runs before poll_keys(), which the
+    // skill records as 189-216 ms to the first frame against 2,219 ms without it.
+    // The empty-note bug came from closing it with a capture already running.
+    caps.codec_shared = false;
     caps.pa_pin = board.codec.pa >= 0;
     caps.panel_rail = board.epd.enabled;
     g_audio = hgn::AudioPath(caps);
@@ -1298,6 +1325,10 @@ extern "C" void app_main(void) {
       got = hgp::events::receive(ev, pdMS_TO_TICKS(wait_ms));
     }
     if (got) {
+      // A bench `idle now` is spent by the first event: the wake that follows is
+      // the one a person would get.
+      g_force_idle = false;
+      const bool was_asleep = g_ui.idle();
       do {
         // Only a finger ends idle. A console line is somebody at a bench too,
         // but counting it would mean a script polling `ui` keeps the panel powered
@@ -1308,6 +1339,12 @@ extern "C" void app_main(void) {
         if (person) {
           last_touch_ms = g_system.now_ms();
           g_key_while_idle = true;
+          // The press that ended the sleep is the wake, not a command. Jake's
+          // gesture: one press brings it back, the next one records - and the
+          // panel's full refresh (~2.1 s) is exactly the time the codec needs to
+          // reopen behind it (measured 1.96 s to the first microphone frame).
+          // Without this the wake press also started a recording on a cold mic.
+          if (was_asleep) g_swallow_press = true;
         }
       } while (hgp::events::receive(ev, 0));
     }
@@ -1336,7 +1373,10 @@ extern "C" void app_main(void) {
     g_radio.tick(now);  // the Bluetooth window: up inside it, off at rest
     poll_network(now);
     g_runtime.tick(now, g_link == Link::Up);
-    poll_keys(now);
+    if (g_swallow_press)
+      g_swallow_press = false;  // the wake press: the panel is redrawing anyway
+    else
+      poll_keys(now);
     // What the audio path is doing, one owner: the demand is built from what the
     // loop knows, and the machine answers with the actions to apply and the rail
     // transition the glass and the runtime follow. The idle timeout stays here - a
@@ -1346,8 +1386,12 @@ extern "C" void app_main(void) {
     demand.playing = g_codec_speaker.busy();
     demand.key_down = key_down_now();
     demand.busy = g_runtime.busy(now);
-    demand.on_cable = power_cable;
-    demand.asked = !power_cable && !g_runtime.busy(now) && now - last_touch_ms > kIdleEnterMs;
+    // A bench `idle now` has to reach the battery's rest path, and may_rest()
+    // refuses to rest on a cable - that guard is what keeps a bench from closing
+    // the codec under the console.
+    demand.on_cable = power_cable && !g_force_idle;
+    demand.asked = (g_force_idle || (!power_cable && now - last_touch_ms > kIdleEnterMs)) &&
+                   !g_runtime.busy(now);
     if (demand.asked && !g_audio.idle())
       ESP_LOGI(TAG, "idle after %u s: panel rail down, a key wakes it",
                static_cast<unsigned>((now - last_touch_ms) / 1000));

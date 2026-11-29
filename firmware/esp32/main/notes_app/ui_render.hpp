@@ -103,6 +103,6 @@ void draw_centred(hg::Canvas& canvas, int y, const char* text, int scale);
 // It clears to paper itself: it is painted over whatever the person was
 // looking at, and a stale Home frame behind the moon would read as a device
 // that is still on. Always a full refresh (ScreenApp::sleep_face()).
-void draw_sleep(hg::Canvas& canvas);
+void draw_sleep(hg::Canvas& canvas, const char* line1 = nullptr, const char* line2 = nullptr);
 
 }  // namespace hgp::notesui

@@ -124,6 +124,15 @@ inline constexpr const char* kZzz = "zzz";
 // is 8 characters (144 px) and the "2 seconds" rides under it at the body size.
 inline constexpr const char* kHint = "hold PWR";
 inline constexpr const char* kHint2 = "2 seconds";
+// The idle face. Not "off": the device is asleep with its radio closed and the
+// panel holding this page, and BOOT is the one key that brings it back - PWR is
+// the latch's own power-off, so naming it here would be a lie.
+// Six characters: "SLEEPING" at the hero size ran off the right edge of the
+  // 200 px panel and cut the G (2026-11-29).
+  inline constexpr const char* kIdleHint = "ASLEEP";
+// 10 characters: the 18-character line overflowed the 200 px panel and lost
+  // its leading "p" on the glass (2026-11-29).
+  inline constexpr const char* kIdleHint2 = "press BOOT";
 }  // namespace sleep
 
 namespace menu {

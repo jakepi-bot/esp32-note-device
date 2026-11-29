@@ -132,14 +132,14 @@ std::atomic<uint8_t> g_bonds{0};
 uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
 
 // Shared by PhoneLink and NoteLink: both are this one radio (port.hpp).
-void radio_note_saved() {
-  if (!g_prepared) return;
-  g_window.note_saved(now_ms());
-}
-void radio_set_pending(uint32_t count) {
-  if (!g_prepared) return;
-  g_window.set_pending(count, now_ms());
-}
+// Bluetooth is a menu action now, not a background service (Jake, 2026-11-29:
+// "Bluetooth will only turn on when we select phone sync from the menu"). A saved
+// note used to open an advertising window here so a phone could come and pull it;
+// the Wi-Fi upload owns delivery, and an advertising radio is the one thing that
+// stops light sleep outright, so both of these are deliberately empty. The Phone
+// screen still opens its own window through open_phone_window().
+void radio_note_saved() { (void)0; }
+void radio_set_pending(uint32_t) { (void)0; }
 std::atomic<uint16_t> g_conn{kNone};
 // A link that wants pairing: the host queue starts security for it, because the
 // connect callback runs under NimBLE's lock and cannot.

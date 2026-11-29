@@ -157,3 +157,22 @@ Two bench traps, both met while writing this:
   On USB the load steps land on the charger's output, not on the cell's rail. So
   the click itself can only be recorded with the unit off the cable; what this
   bench proves is the wake rate sound, not the audio.
+
+## The click, timed against a known codec state (2026-11-29, open)
+
+Jake's report during the codec A/B drain run, unit on the cell, idle, no notes
+taken: the clicking was audible again about 30 minutes in. The test was armed
+with `abtest on`, which alternates 15-minute phases — 0: codec open (resting),
+1: speaker codec force-closed, 2: open again. Thirty minutes lands on the
+boundary where the codec reopens for the second time.
+
+That is a correlation, not proof: he may simply have noticed it then, and the
+sound was not recorded (the USB camera cannot hear the cell's rail — see the
+bench trap above, and it was off the cable by design). What it does say is that
+the click is not tied to the wake rate, which is now clean: `msleep` reads
+60001 on every line of these runs, so the loop sleeps the full minute in 10 s
+takes and the 1 Hz wake tax is gone. Whatever clicks is being clocked by
+something other than the CPU waking.
+
+The A/B run itself will price the codec's current draw; if the closed phases
+prove cheap, the next question is what the codec does when it reopens.

@@ -180,6 +180,33 @@ bool LatchPower::hold() {
   return err == ESP_OK && gpio_get_level(pin) == 1;
 }
 
+void LatchPower::hold_through_deep_sleep() {
+  if (cfg_.enable < 0) return;
+  const auto pin = static_cast<gpio_num_t>(cfg_.enable);
+  gpio_set_level(pin, 1);
+  gpio_hold_en(pin);
+  gpio_deep_sleep_hold_en();
+  ESP_LOGI("hg.power", "latch GPIO %d held through deep sleep (pad %d)", cfg_.enable,
+           gpio_get_level(pin));
+}
+
+void LatchPower::release_deep_sleep_hold() {
+  if (cfg_.enable < 0) {
+    gpio_deep_sleep_hold_dis();
+    return;
+  }
+  const auto pin = static_cast<gpio_num_t>(cfg_.enable);
+  // Order matters: the output register must read 1 before the hold is released.
+  // Released first, the pad follows the register's reset value (0) for the few
+  // cycles before gpio_set_level, the latch opens, and the board is off before
+  // the app can log the wake.
+  gpio_set_level(pin, 1);
+  gpio_hold_dis(pin);
+  gpio_deep_sleep_hold_dis();
+  ESP_LOGI("hg.power", "latch GPIO %d released from deep-sleep hold (pad %d)", cfg_.enable,
+           gpio_get_level(pin));
+}
+
 // The PWR key's own level, 1 when released. The console reports it, because a
 // sense line that sits low on battery is a phantom press the firmware ignores.
 int LatchPower::key_level() const {

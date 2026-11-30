@@ -94,6 +94,13 @@ constexpr uint32_t kIdleEnterMs = 60000;
 // crystal settling and the loop's own pass. A key still wakes it on its GPIO edge
 // in microseconds, so the person never waits for this timer.
 constexpr uint32_t kIdleWaitMs = 60000;
+// How long the device rests before deep sleep replaces the doze. Light sleep here
+// costs about what being awake costs (a night of 60 s cycles averaged ~29 mA, and
+// its 30 mA charge held the same 8-9 hours awake did), while deep sleep shuts the
+// flash and PSRAM down. It buys that at the price of a cold boot on wake, so a
+// device picked up while it is still warm answers instantly and only one left
+// alone goes under.
+uint32_t g_deep_idle_ms = 600000;
 constexpr uint32_t kPowerHoldMs = 1500;
 // A power source that changes under the firmware must not read as a finger on
 // PWR for this long: the sense line is part of the power circuit on this board.
@@ -239,8 +246,22 @@ uint32_t g_sleephold_min = 0;
 uint32_t g_deephole_min = 0;
 // One unplug, both answers: light sleep for N minutes, then deep sleep for N.
 bool g_holdtest = false;
+uint32_t g_deeptest_sec = 0;
+// Filled by the boot path, reported from the loop where the runtime is up.
+int g_deep_end_cause = -1;
+int g_wake_report_cause = -1;
+int g_wake_report_left = 0;
 
 namespace {
+// A wake test that needs no cable pull: sleep N seconds, wake, log, repeat. The
+// marker is the only state that survives, so the cycles run themselves across resets.
+void arm_deeptest_marker(uint32_t sec, int cycles_left) {
+  if (FILE* m = std::fopen("/sdcard/hg-deeptest.mark", "w")) {
+    std::fprintf(m, "%u %d\n", static_cast<unsigned>(sec), cycles_left);
+    std::fclose(m);
+  }
+}
+
 void arm_deep_hold_marker(uint32_t mins) {
   if (FILE* m = std::fopen("/sdcard/hg-hold.mark", "w")) {
     std::fprintf(m, "deephole %u\n", static_cast<unsigned>(mins));
@@ -948,6 +969,31 @@ std::string console_line(std::string_view line) {
     esp_timer_dump(stdout);
     return "@ok timers dumped above";
   }
+  if (line.rfind("deeptest", 0) == 0) {
+    // Proves the latch survives a deep-sleep reset without a trip to the cell.
+    unsigned sec = 15;
+    int cycles = 3;
+    const std::string arg(line.substr(std::min<size_t>(line.size(), 8)));
+    std::sscanf(arg.c_str(), "%u %d", &sec, &cycles);
+    if (sec < 5) sec = 5;
+    if (sec > 600) sec = 600;
+    if (cycles < 1) cycles = 1;
+    if (cycles > 20) cycles = 20;
+    arm_deeptest_marker(sec, cycles - 1);
+    g_deeptest_sec = sec;
+    char out[120];
+    std::snprintf(out, sizeof out, "@ok deeptest: %u s x %d cycles, watching the latch", sec, cycles);
+    return out;
+  }
+  if (line.rfind("deepidle", 0) == 0) {
+    // 0 keeps the doze forever; the default is ten minutes of rest.
+    const unsigned secs = static_cast<unsigned>(
+        std::strtoul(std::string(line.substr(std::min<size_t>(line.size(), 8))).c_str(), nullptr, 10));
+    g_deep_idle_ms = static_cast<uint32_t>(secs) * 1000;
+    char out[96];
+    std::snprintf(out, sizeof out, "@ok deep sleep after %u s of rest", secs);
+    return out;
+  }
   if (line == "pins") {
     // What the board's power-bearing pins are actually at: a pin kept through sleep
     // holds whatever level it had, so "is the amp still enabled" is a question the
@@ -1135,6 +1181,9 @@ extern "C" void app_main(void) {
   // hold on PWR releases it in hardware, so the shutdown below is the graceful
   // path and comes first (flush, close, drop the latch).
   const bool latched = board.latch_power.enabled && g_latch.begin(board.latch_power);
+  // A deep sleep before this one left a pad hold on the latch line; release it or
+  // the pin stays frozen at whatever level the last run left.
+  if (latched) g_latch.release_deep_sleep_hold();
   if (board.latch_power.enabled && !latched) ESP_LOGE(TAG, "battery latch did not answer");
 
   const i2c_master_bus_handle_t i2c_bus = hgp::i2c::bus(board.i2c);
@@ -1202,15 +1251,30 @@ extern "C" void app_main(void) {
   // 2026-11-23), which is a processor awake for nothing.
   {
     apply_power_management(g_latch.external_power().value_or(false));
-    // A deep hold ends in a reset, so its second half is read here: the marker was
-    // written before the chip went down.
+    // Both markers are read here but reported from the loop. Nothing in this block
+    // may call the runtime: it has not started yet, and power_log_note here hung the
+    // board with its marker still on the card - enumerated on USB, console silent,
+    // which reads exactly like a dead device.
     if (FILE* m = std::fopen("/sdcard/hg-hold.mark", "r")) {
       std::fclose(m);
       std::remove("/sdcard/hg-hold.mark");
-      char what[64];
-      std::snprintf(what, sizeof what, "deephole end wake=%d",
-                    static_cast<int>(esp_sleep_get_wakeup_cause()));
-      power_log_note(what);
+      g_deep_end_cause = static_cast<int>(esp_sleep_get_wakeup_cause());
+    }
+    // The wake test continues itself, one reset at a time.
+    if (FILE* m = std::fopen("/sdcard/hg-deeptest.mark", "r")) {
+      unsigned sec = 15;
+      int left = 0;
+      if (std::fscanf(m, "%u %d", &sec, &left) != 2) left = 0;
+      std::fclose(m);
+      std::remove("/sdcard/hg-deeptest.mark");
+      g_wake_report_cause = static_cast<int>(esp_sleep_get_wakeup_cause());
+      g_wake_report_left = left;
+      if (left > 0 && sec >= 5) {
+        arm_deeptest_marker(sec, left - 1);
+        esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(sec) * 1000000ULL);
+        g_latch.hold_through_deep_sleep();
+        esp_deep_sleep_start();  // does not return
+      }
     }
     // Light sleep disconnects every GPIO it was not told to keep, and this board
     // is latch-powered: without this the battery latch drops mid-sleep, the
@@ -1361,6 +1425,21 @@ extern "C" void app_main(void) {
     // A cable plugged in after boot: the console starts here rather than from a
     // poll of its own (port_console.cpp). One branch, no new wake.
     hgp::console::start_if_host();
+    // Wake reports deferred from the boot path, where the runtime is not up yet.
+    if (g_wake_report_cause >= 0) {
+      char what[96];
+      std::snprintf(what, sizeof what, "deeptest wake=%d left=%d", g_wake_report_cause,
+                    g_wake_report_left);
+      power_log_note(what);
+      if (g_wake_report_left <= 0) power_log_note("deeptest done");
+      g_wake_report_cause = -1;
+    }
+    if (g_deep_end_cause >= 0) {
+      char what[64];
+      std::snprintf(what, sizeof what, "deephole end wake=%d", g_deep_end_cause);
+      power_log_note(what);
+      g_deep_end_cause = -1;
+    }
     hgp::Event ev;
     // A resting notes device has nothing to animate: the panel is bistable and
     // the work arrives as an event (a key, a console line, a phone, the clock).
@@ -1383,6 +1462,14 @@ extern "C" void app_main(void) {
     // press still ends the sleep at once.
     // A hold, if one is armed and the cable is gone: one long sleep, the only way
     // the gauge's 1% step can resolve a state whose current is a few mA.
+    if (g_deeptest_sec != 0) {
+      const uint32_t sec = g_deeptest_sec;
+      g_deeptest_sec = 0;
+      power_log_note("deeptest sleep");
+      esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(sec) * 1000000ULL);
+      g_latch.hold_through_deep_sleep();
+      esp_deep_sleep_start();  // does not return
+    }
     if ((g_sleephold_min != 0 || g_deephole_min != 0 || g_holdtest) &&
         g_latch.external_power() == std::optional<bool>(false)) {
       const bool deep = g_deephole_min != 0;
@@ -1395,6 +1482,7 @@ extern "C" void app_main(void) {
         power_log_note("deephole begin");
         esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(mins) * 60ULL * 1000000ULL);
         arm_deep_hold_marker(mins);
+        g_latch.hold_through_deep_sleep();
         esp_deep_sleep_start();  // does not return
       }
       power_log_note("sleephold begin");
@@ -1413,6 +1501,7 @@ extern "C" void app_main(void) {
         power_log_note("deephole begin");
         esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(mins) * 60ULL * 1000000ULL);
         arm_deep_hold_marker(mins);
+        g_latch.hold_through_deep_sleep();
         esp_deep_sleep_start();  // does not return
       }
     }
@@ -1432,6 +1521,18 @@ extern "C" void app_main(void) {
 #endif
     bool got = false;
     if (deep_idle) {
+      // PWR is the only key that can wake a deep sleep: BOOT is GPIO0, the strap
+      // pin, and a wake with it held comes up in the ROM's download mode. The face
+      // already reads ASLEEP, and the panel rail is down by the time this runs.
+      const auto& board_pins = hgp::board_config();
+      if (g_deep_idle_ms != 0 && g_ui.idle() && board_pins.latch_power.key >= 0 &&
+          g_latch.external_power() == std::optional<bool>(false) &&
+          g_system.now_ms() - last_touch_ms >= g_deep_idle_ms) {
+        esp_sleep_enable_ext1_wakeup(1ULL << board_pins.latch_power.key,
+                                     ESP_EXT1_WAKEUP_ANY_LOW);
+        g_latch.hold_through_deep_sleep();
+        esp_deep_sleep_start();  // does not return; the next boot is the wake
+      }
       esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(kIdleWaitMs) * 1000);
       const int64_t began_us = esp_timer_get_time();
       esp_light_sleep_start();

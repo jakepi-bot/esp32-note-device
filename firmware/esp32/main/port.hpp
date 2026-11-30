@@ -939,6 +939,12 @@ class LatchPower final : public hg::Power {
   // log unless it had to), and the two levels are what the diagnostics report.
   int latch_level();
   bool hold();
+  // Deep sleep is a reset with the pads held: without gpio_hold_en the latch line
+  // goes to the pad default and the board dies at the moment the chip goes down.
+  // Arm it before esp_deep_sleep_start(), release it at the next boot, or the pad
+  // cannot be driven again.
+  void hold_through_deep_sleep();
+  void release_deep_sleep_hold();
   int key_level() const;
   // The raw charging pin, for the bench: external_power() ORs it with the USB-JTAG
   // flag, which is false whenever the chip sleeps, and this says which one lied.

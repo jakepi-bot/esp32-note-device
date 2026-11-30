@@ -187,6 +187,10 @@ class EspSystem final : public hg::System {
     uint32_t longest_ms = 0;
   };
   static WakeMix light_sleep_wakes();
+  // The loop's own light sleeps were invisible to WakeMix: nothing wrote the RTC
+  // counters, so every night logged asleep=0 w_timer=0 while it slept 60 of every
+  // 60 seconds. Call this after each esp_light_sleep_start().
+  static void note_light_sleep_exit(uint32_t slept_ms);
   static void reset_light_sleep_exits();
   // Register the light-sleep counter without the doze lock.
   static void enable_sleep_accounting();

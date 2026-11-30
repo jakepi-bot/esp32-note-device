@@ -232,6 +232,31 @@ uint64_t g_manual_sleep_us = 0;
 bool g_force_idle = false;
 // Set when a press ended the sleep: that press wakes, the next one acts.
 bool g_swallow_press = false;
+// Bench holds: one long sleep measures the state's own current, which the loop's
+// minute cycles cannot resolve past the gauge's 1% step. Set by `sleephold <min>`
+// / `deephole <min>`, spent on the cell, reported into hg-power.log.
+uint32_t g_sleephold_min = 0;
+uint32_t g_deephole_min = 0;
+// One unplug, both answers: light sleep for N minutes, then deep sleep for N.
+bool g_holdtest = false;
+
+namespace {
+void arm_deep_hold_marker(uint32_t mins) {
+  if (FILE* m = std::fopen("/sdcard/hg-hold.mark", "w")) {
+    std::fprintf(m, "deephole %u\n", static_cast<unsigned>(mins));
+    std::fclose(m);
+  }
+}
+// One line into the battery bench's file, with the status string that carries the
+// battery reading. The card is the only witness on the cell.
+void power_log_note(const char* what) {
+  FILE* f = std::fopen("/sdcard/hg-power.log", "a");
+  if (f == nullptr) return;
+  const std::string st = g_runtime.console("status");
+  std::fprintf(f, "%lu %s %s\n", static_cast<unsigned long>(g_system.now_ms() / 1000), what, st.c_str());
+  std::fclose(f);
+}
+}  // namespace
 bool g_ab_on = false;
 int g_ab_phase = -1;
 uint32_t g_ab_start_ms = 0;
@@ -675,6 +700,23 @@ std::string console_line(std::string_view line) {
     return "@error usage: wifi [on | off]";
   }
   if (wtrim == "wifi") return g_runtime.console(wtrim);
+  if (line.rfind("sleephold ", 0) == 0 || line.rfind("deephole ", 0) == 0 ||
+      line.rfind("holdtest ", 0) == 0) {
+    // Run this, then unplug: the hold starts as soon as the cable is gone, so the
+    // measurement is on the cell without a second trip to the console.
+    const bool deep = line[0] == 'd';
+    const bool chain = line[0] == 'h';
+    const std::string arg(line.substr(line.find(' ') + 1));
+    const unsigned long mins = std::strtoul(arg.c_str(), nullptr, 10);
+    if (mins == 0 || mins > 480) return "@error 1..480 minutes";
+    if (deep) g_deephole_min = static_cast<uint32_t>(mins);
+    else g_sleephold_min = static_cast<uint32_t>(mins);
+    if (chain) g_holdtest = true;
+    char out[120];
+    std::snprintf(out, sizeof out, "@ok %s hold armed for %lu min, unplug now",
+                  deep ? "deep" : (chain ? "light+deep" : "light"), mins);
+    return out;
+  }
   if (line == "pmsleep") {
     // Force one light sleep with a one-second timer: if this works, the hardware
     // and the clocks are fine and something is keeping the idle task off the CPU.
@@ -690,6 +732,27 @@ std::string console_line(std::string_view line) {
                   esp_err_to_name(err), (static_cast<int64_t>(g_system.now_us()) - before) / 1000,
                   static_cast<unsigned>(hgp::EspSystem::slept_ms_total()));
     return out;
+  }
+  if (line.rfind("logpart ", 0) == 0) {
+    // A whole night does not fit one console reply: `logpart <offset>` returns the
+    // next 24 KB of hg-power.log so the file can be pulled in pieces and read on
+    // the host. The card keeps the night; only the tail came back before this.
+    const std::string arg(line.substr(8));
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(arg.c_str(), &end, 10);
+    if (end == arg.c_str()) return "@error use: logpart <offset>";
+    unsigned off = static_cast<unsigned>(parsed);
+    FILE* f = std::fopen("/sdcard/hg-power.log", "rb");
+    if (f == nullptr) return "@error no power log on the card";
+    std::fseek(f, 0, SEEK_END);
+    const long total = std::ftell(f);
+    if (off > static_cast<unsigned>(total)) off = static_cast<unsigned>(total);
+    std::fseek(f, static_cast<long>(off), SEEK_SET);
+    std::string chunk(24000, '\0');
+    const size_t got = std::fread(&chunk[0], 1, chunk.size(), f);
+    std::fclose(f);
+    chunk.resize(got);
+    return "@ok logpart " + std::to_string(off) + "/" + std::to_string(total) + "\n" + chunk;
   }
   if (line == "powerlog") {
     // The battery bench's record, tail first: what the device saw while it was
@@ -884,6 +947,22 @@ std::string console_line(std::string_view line) {
                 next > 0 ? static_cast<long long>((next - esp_timer_get_time()) / 1000) : -1LL);
     esp_timer_dump(stdout);
     return "@ok timers dumped above";
+  }
+  if (line == "pins") {
+    // What the board's power-bearing pins are actually at: a pin kept through sleep
+    // holds whatever level it had, so "is the amp still enabled" is a question the
+    // console can answer without a meter.
+    const auto& b = hgp::board_config();
+    char out[320];
+    std::snprintf(out, sizeof out,
+                  "@ok pins: latch en=%d pwr key=%d amp pa=%d epd pwr=%d rec key=%d touch int=%d",
+                  b.latch_power.enabled ? gpio_get_level(static_cast<gpio_num_t>(b.latch_power.enable)) : -1,
+                  b.latch_power.key >= 0 ? gpio_get_level(static_cast<gpio_num_t>(b.latch_power.key)) : -1,
+                  b.codec.pa >= 0 ? gpio_get_level(static_cast<gpio_num_t>(b.codec.pa)) : -1,
+                  b.epd.pwr >= 0 ? gpio_get_level(static_cast<gpio_num_t>(b.epd.pwr)) : -1,
+                  b.buttons.record >= 0 ? gpio_get_level(static_cast<gpio_num_t>(b.buttons.record)) : -1,
+                  b.touch.int_gpio >= 0 ? gpio_get_level(static_cast<gpio_num_t>(b.touch.int_gpio)) : -1);
+    return out;
   }
   if (line == "power") {
     // The three lines that decide whether a board on battery stays up: the
@@ -1123,6 +1202,16 @@ extern "C" void app_main(void) {
   // 2026-11-23), which is a processor awake for nothing.
   {
     apply_power_management(g_latch.external_power().value_or(false));
+    // A deep hold ends in a reset, so its second half is read here: the marker was
+    // written before the chip went down.
+    if (FILE* m = std::fopen("/sdcard/hg-hold.mark", "r")) {
+      std::fclose(m);
+      std::remove("/sdcard/hg-hold.mark");
+      char what[64];
+      std::snprintf(what, sizeof what, "deephole end wake=%d",
+                    static_cast<int>(esp_sleep_get_wakeup_cause()));
+      power_log_note(what);
+    }
     // Light sleep disconnects every GPIO it was not told to keep, and this board
     // is latch-powered: without this the battery latch drops mid-sleep, the
     // supply opens and the chip is gone - it vanished from USB the first time
@@ -1292,6 +1381,41 @@ extern "C" void app_main(void) {
     // timer wake at the loop's own period costs one exit instead of ten. The
     // touch controller's INT line is armed for a GPIO wake in port_touch, so a
     // press still ends the sleep at once.
+    // A hold, if one is armed and the cable is gone: one long sleep, the only way
+    // the gauge's 1% step can resolve a state whose current is a few mA.
+    if ((g_sleephold_min != 0 || g_deephole_min != 0 || g_holdtest) &&
+        g_latch.external_power() == std::optional<bool>(false)) {
+      const bool deep = g_deephole_min != 0;
+      const bool chain = g_holdtest;
+      const uint32_t mins = deep ? g_deephole_min : (g_sleephold_min ? g_sleephold_min : g_deephole_min);
+      g_deephole_min = 0;
+      g_sleephold_min = 0;
+      g_holdtest = false;
+      if (deep) {
+        power_log_note("deephole begin");
+        esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(mins) * 60ULL * 1000000ULL);
+        arm_deep_hold_marker(mins);
+        esp_deep_sleep_start();  // does not return
+      }
+      power_log_note("sleephold begin");
+      esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(mins) * 60ULL * 1000000ULL);
+      {
+        const int64_t began_us = esp_timer_get_time();
+        esp_light_sleep_start();
+        const uint64_t slept_us = static_cast<uint64_t>(esp_timer_get_time() - began_us);
+        g_manual_sleep_us += slept_us;
+        hgp::EspSystem::note_light_sleep_exit(static_cast<uint32_t>(slept_us / 1000));
+      }
+      power_log_note("sleephold end");
+      if (chain) {
+        // Second half of `holdtest`: the same minutes in deep sleep. The marker
+        // outlives the reset, so the boot after it closes the measurement.
+        power_log_note("deephole begin");
+        esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(mins) * 60ULL * 1000000ULL);
+        arm_deep_hold_marker(mins);
+        esp_deep_sleep_start();  // does not return
+      }
+    }
     if (g_ab_on) {
       const int phase = static_cast<int>(((g_system.now_ms() - g_ab_start_ms) / 900000u) % 2u);
       if (phase != g_ab_phase) {
@@ -1311,7 +1435,9 @@ extern "C" void app_main(void) {
       esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(kIdleWaitMs) * 1000);
       const int64_t began_us = esp_timer_get_time();
       esp_light_sleep_start();
-      g_manual_sleep_us += static_cast<uint64_t>(esp_timer_get_time() - began_us);
+      const uint64_t slept_us = static_cast<uint64_t>(esp_timer_get_time() - began_us);
+      g_manual_sleep_us += slept_us;
+      hgp::EspSystem::note_light_sleep_exit(static_cast<uint32_t>(slept_us / 1000));
       // Give the USB-JTAG flag a moment before the next pass decides to sleep again.
       // This board has no charging pin (LatchPower reports level -1), so
       // external_power() is ONLY usb_serial_jtag_is_connected() - and that reads

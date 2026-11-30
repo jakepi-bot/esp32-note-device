@@ -181,6 +181,18 @@ EspSystem::WakeMix EspSystem::light_sleep_wakes() {
   return mix;
 }
 
+void EspSystem::note_light_sleep_exit(uint32_t slept_ms) {
+  const esp_sleep_wakeup_cause_t why = esp_sleep_get_wakeup_cause();
+  if (why == ESP_SLEEP_WAKEUP_TIMER) g_wake_timer_rtc++;
+  else if (why == ESP_SLEEP_WAKEUP_GPIO || why == ESP_SLEEP_WAKEUP_EXT1 ||
+           why == ESP_SLEEP_WAKEUP_EXT0) g_wake_gpio_rtc++;
+  else g_wake_other_rtc++;
+  g_slept_ms_rtc += slept_ms;
+  if (g_sleep_shortest_ms_rtc == 0 || slept_ms < g_sleep_shortest_ms_rtc)
+    g_sleep_shortest_ms_rtc = slept_ms;
+  if (slept_ms > g_sleep_longest_ms_rtc) g_sleep_longest_ms_rtc = slept_ms;
+}
+
 void EspSystem::reset_light_sleep_exits() {
   g_wakes_magic = kWakesMagic;
   g_wakes_rtc = 0;

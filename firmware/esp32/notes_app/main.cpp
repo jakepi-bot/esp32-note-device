@@ -24,6 +24,7 @@
 #include "device_config.hpp"
 #include "key_poll.hpp"
 #include "driver/gpio.h"
+#include "driver/rtc_io.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_pm.h"
@@ -257,6 +258,9 @@ uint32_t g_deephole_min = 0;
 // One unplug, both answers: light sleep for N minutes, then deep sleep for N.
 bool g_holdtest = false;
 uint32_t g_deeptest_sec = 0;
+// Arms the PWR wake alongside the timer, so the arm that only ever ran on a cell
+// can be proven on a cable.
+bool g_deeptest_pwr = false;
 // Phase probe: alternate the rest state every N minutes inside one run, so the two
 // slopes share a cell, a temperature and a voltage region. Comparing across builds
 // or across unplugs is what produced two irreconcilable numbers before.
@@ -1014,6 +1018,7 @@ std::string console_line(std::string_view line) {
     return "@ok timers dumped above";
   }
   if (line.rfind("deeptest", 0) == 0) {
+    g_deeptest_pwr = line.find("pwr") != std::string::npos;
     // Proves the latch survives a deep-sleep reset without a trip to the cell.
     unsigned sec = 15;
     int cycles = 3;
@@ -1505,7 +1510,8 @@ extern "C" void app_main(void) {
     // Wake reports deferred from the boot path, where the runtime is not up yet.
     if (g_wake_report_cause >= 0) {
       char what[96];
-      std::snprintf(what, sizeof what, "deeptest wake=%d left=%d", g_wake_report_cause,
+      std::snprintf(what, sizeof what, "deeptest wake=%d mask=%llx left=%d", g_wake_report_cause,
+                    static_cast<unsigned long long>(esp_sleep_get_gpio_wakeup_status()),
                     g_wake_report_left);
       power_log_note(what);
       if (g_wake_report_left <= 0) power_log_note("deeptest done");
@@ -1545,6 +1551,18 @@ extern "C" void app_main(void) {
       power_log_note("deeptest sleep");
       esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(sec) * 1000000ULL);
       g_latch.hold_through_deep_sleep();
+      if (g_deeptest_pwr && hgp::board_config().latch_power.key >= 0) {
+        char note[64];
+        const auto key = static_cast<gpio_num_t>(hgp::board_config().latch_power.key);
+        if (hgp::board_config().buttons.record >= 0)
+          gpio_wakeup_disable(static_cast<gpio_num_t>(hgp::board_config().buttons.record));
+        gpio_wakeup_enable(key, GPIO_INTR_LOW_LEVEL);
+        const esp_err_t rc = esp_sleep_enable_gpio_wakeup();
+        std::snprintf(note, sizeof note, "entry key=%ld rc=%d", static_cast<long>(gpio_get_level(key)),
+                      static_cast<int>(rc));
+        power_log_note(note);
+        g_deeptest_pwr = false;
+      }
       esp_deep_sleep_start();  // does not return
     }
     if ((g_sleephold_min != 0 || g_deephole_min != 0 || g_holdtest) &&
@@ -1605,8 +1623,17 @@ extern "C" void app_main(void) {
       if (g_deep_idle_ms != 0 && g_ui.idle() && board_pins.latch_power.key >= 0 &&
           g_latch.external_power() == std::optional<bool>(false) &&
           g_system.now_ms() - last_touch_ms >= g_deep_idle_ms) {
-        esp_sleep_enable_ext1_wakeup(1ULL << board_pins.latch_power.key,
-                                     ESP_EXT1_WAKEUP_ANY_LOW);
+        // The GPIO wake block, not ext0/ext1: both of those armed RTC pin 0 on this
+        // chip and the device came straight back (wake=7, mask=1, uptime 9 s -> 3 s),
+        // so it never rested and cycled every ten minutes with panel and radio up.
+        // Only PWR may wake this. The start-up call arms both keys for the polled
+        // light sleep, and BOOT is GPIO0: its pull-up is a digital one, so it floats
+        // low in deep sleep and the wake fires at entry. Every row of the overnight
+        // log is the same ten-minute cycle - panel up, radio up, mask=1, cause 7.
+        if (board_pins.buttons.record >= 0)
+          gpio_wakeup_disable(static_cast<gpio_num_t>(board_pins.buttons.record));
+        gpio_wakeup_enable(static_cast<gpio_num_t>(board_pins.latch_power.key),
+                           GPIO_INTR_LOW_LEVEL);
         g_latch.hold_through_deep_sleep();
         esp_deep_sleep_start();  // does not return; the next boot is the wake
       }

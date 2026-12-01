@@ -1,6 +1,7 @@
 #include "port.hpp"
 
 #include "driver/gpio.h"
+#include "driver/rtc_io.h"
 #include "driver/usb_serial_jtag.h"
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_log.h"
@@ -184,6 +185,17 @@ bool LatchPower::hold() {
 void LatchPower::hold_through_deep_sleep() {
   if (cfg_.enable < 0) return;
   const auto pin = static_cast<gpio_num_t>(cfg_.enable);
+  // The key first: gpio_deep_sleep_hold_en() freezes the pads, and an RTC pull-up
+  // asked for afterwards comes back INVALID_STATE and does nothing - which is how a
+  // wake pin ends up floating low and firing the moment the domain drops.
+  esp_err_t key_init = ESP_OK, key_pull = ESP_OK;
+  if (cfg_.key >= 0) {
+    const auto key = static_cast<gpio_num_t>(cfg_.key);
+    key_init = rtc_gpio_init(key);
+    rtc_gpio_set_direction(key, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pulldown_dis(key);
+    key_pull = rtc_gpio_pullup_en(key);
+  }
   gpio_set_level(pin, 1);
   gpio_hold_en(pin);
   gpio_deep_sleep_hold_en();
@@ -193,8 +205,15 @@ void LatchPower::hold_through_deep_sleep() {
   // which is what every cell test did, while every USB test passed on the cable's
   // back-feed. Keeping the domain up costs a few microamps.
   esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
-  ESP_LOGI("hg.power", "latch GPIO %d held through deep sleep (pad %d)", cfg_.enable,
-           gpio_get_level(pin));
+  // The key is the deep-sleep wake source, and a pad whose only pull-up is the
+  // digital one reads low the moment that domain drops: an ext1 ANY_LOW arm on it
+  // then fires at entry, so the device reboots instead of resting - a ten-minute
+  // cycle, awake almost all of it, which is what flattened the cell. An RTC pull-up
+  // survives into deep sleep and holds the key high until a finger pulls it down.
+  ESP_LOGI("hg.power", "latch GPIO %d held (pad %d), key %d at %d init=%d pull=%d",
+           cfg_.enable, gpio_get_level(pin), cfg_.key,
+           cfg_.key >= 0 ? rtc_gpio_get_level(static_cast<gpio_num_t>(cfg_.key)) : -1,
+           static_cast<int>(key_init), static_cast<int>(key_pull));
 }
 
 void LatchPower::release_deep_sleep_hold() {

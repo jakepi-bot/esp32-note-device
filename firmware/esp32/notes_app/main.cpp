@@ -237,6 +237,14 @@ uint64_t g_manual_sleep_us = 0;
 // Bench: `idle now` takes the battery's idle path while the cable supplies it, so
 // the sleep face and the codec close can be seen without unplugging.
 bool g_force_idle = false;
+bool g_force_idle_latched = false;  // `idle hold`: survives console events
+// The last demand the audio path was given, so `audio` can show which field is
+// holding the device awake instead of guessing from the outside.
+hgn::PathDemand g_last_demand;
+// Seconds the audio path has been resting without a break, which is what a night's
+// rows are read for: 0 says it is awake, and a number that keeps climbing across
+// hours says the rest held.
+uint32_t g_rest_since_ms = 0;
 // Set when a press ended the sleep: that press wakes, the next one acts.
 bool g_swallow_press = false;
 // Bench holds: one long sleep measures the state's own current, which the loop's
@@ -247,6 +255,16 @@ uint32_t g_deephole_min = 0;
 // One unplug, both answers: light sleep for N minutes, then deep sleep for N.
 bool g_holdtest = false;
 uint32_t g_deeptest_sec = 0;
+// Phase probe: alternate the rest state every N minutes inside one run, so the two
+// slopes share a cell, a temperature and a voltage region. Comparing across builds
+// or across unplugs is what produced two irreconcilable numbers before.
+hgn::PathCaps g_base_caps;
+bool g_probe_on = false;
+uint32_t g_probe_min = 20;
+uint32_t g_probe_t0 = 0;
+int g_probe_phase = 0;
+uint32_t g_power_log_ms = 600000;
+bool g_bench_log = false;
 // Filled by the boot path, reported from the loop where the runtime is up.
 int g_deep_end_cause = -1;
 int g_wake_report_cause = -1;
@@ -933,6 +951,26 @@ std::string console_line(std::string_view line) {
     g_force_idle = true;
     return "@ok idle path taken (bench)";
   }
+  if (line == "idle hold" || line == "idle release") {
+    // `idle now` is spent by the first event, and the console's own reply is one,
+    // so a scripted check could never see the rest state. This one latches.
+    g_force_idle_latched = line == "idle hold";
+    return g_force_idle_latched ? "@ok rest state held (bench)" : "@ok rest state released";
+  }
+  if (line == "audio") {
+    // Where the audio path stands and, if it is not resting, which demand field
+    // says so. `playing` and `capturing` are the machine's own latches.
+    char out[220];
+    std::snprintf(out, sizeof out,
+                  "@audio state=%s codec=%s released=%s | asked=%d on_cable=%d capturing=%d "
+                  "playing=%d key_down=%d busy=%d | latched playing=%d capturing=%d",
+                  g_audio.idle() ? "idle" : (g_audio.awake() ? "awake" : "asleep"),
+                  g_audio.codec_closed() ? "closed" : "open", g_audio.released() ? "yes" : "no",
+                  g_last_demand.asked, g_last_demand.on_cable, g_last_demand.capturing,
+                  g_last_demand.playing, g_last_demand.key_down, g_last_demand.busy,
+                  g_audio.latched_playing(), g_audio.latched_capturing());
+    return out;
+  }
   if (line == "cable") {
     // The three answers `external_power()` is built from, separately: with 10 s
     // sleeps the USB-JTAG flag is false almost always, so the charging pin is the
@@ -988,6 +1026,38 @@ std::string console_line(std::string_view line) {
     char out[120];
     std::snprintf(out, sizeof out, "@ok deeptest: %u s x %d cycles, watching the latch", sec, cycles);
     return out;
+  }
+  if (line.rfind("powerprobe", 0) == 0) {
+    // The two-hour run: A closes the codec at rest, B leaves it powered. Read the
+    // slopes back from the rows, not from the battery percentage.
+    const std::string arg(line.substr(std::min<size_t>(line.size(), 10)));
+    if (arg.find("off") != std::string::npos) {
+      g_probe_on = false;
+      return "@ok probe off";
+    }
+    unsigned mins = 20;
+    std::sscanf(arg.c_str(), " on %u", &mins);
+    if (mins < 5) mins = 5;
+    g_probe_on = true;
+    g_probe_min = mins;
+    g_probe_t0 = 0;
+    g_probe_phase = 0;
+    char out[110];
+    std::snprintf(out, sizeof out, "@ok probe: %u min phases, codec closed then left up", mins);
+    return out;
+  }
+  if (line.rfind("lograte", 0) == 0) {
+    unsigned secs = 600;
+    std::sscanf(std::string(line.substr(std::min<size_t>(line.size(), 7))).c_str(), " %u", &secs);
+    if (secs < 10) secs = 10;
+    g_power_log_ms = secs * 1000;
+    char out[80];
+    std::snprintf(out, sizeof out, "@ok a power row every %u s", secs);
+    return out;
+  }
+  if (line.rfind("benchlog", 0) == 0) {
+    g_bench_log = line.find("off") == std::string_view::npos;
+    return g_bench_log ? "@ok a row a minute (bench)" : "@ok product logging";
   }
   if (line.rfind("deepidle", 0) == 0) {
     // 0 keeps the doze forever; the default is ten minutes of rest.
@@ -1247,6 +1317,7 @@ extern "C" void app_main(void) {
     caps.codec_shared = false;
     caps.pa_pin = board.codec.pa >= 0;
     caps.panel_rail = board.epd.enabled;
+    g_base_caps = caps;  // the probe flips one field of this between phases
     g_audio = hgn::AudioPath(caps);
   }
   // Power management: the full gadget app configures it, and the notes build
@@ -1620,17 +1691,41 @@ extern "C" void app_main(void) {
     // A bench `idle now` has to reach the battery's rest path, and may_rest()
     // refuses to rest on a cable - that guard is what keeps a bench from closing
     // the codec under the console.
-    demand.on_cable = power_cable && !g_force_idle;
-    demand.asked = (g_force_idle || (!power_cable && now - last_touch_ms > kIdleEnterMs)) &&
+    const bool rest_bench = g_force_idle || g_force_idle_latched;
+    demand.on_cable = power_cable && !rest_bench;
+    demand.asked = (rest_bench || (!power_cable && now - last_touch_ms > kIdleEnterMs)) &&
                    !g_runtime.busy(now);
     if (demand.asked && !g_audio.idle())
       ESP_LOGI(TAG, "idle after %u s: panel rail down, a key wakes it",
                static_cast<unsigned>((now - last_touch_ms) / 1000));
+    // The probe: alternate the rest behaviour every N minutes. B leaves the codec
+    // powered at rest, which is the board's shipped behaviour before the idle
+    // closure existed; A is what ships now. The difference between the two slopes
+    // is the codec's cost, measured on one cell at one voltage.
+    if (g_probe_on) {
+      if (g_probe_t0 == 0) g_probe_t0 = now;
+      const uint32_t span = g_probe_min * 60000;
+      const int phase = static_cast<int>((now - g_probe_t0) / span) % 2;
+      if (phase != g_probe_phase) {
+        g_probe_phase = phase;
+        hgn::PathCaps p = g_base_caps;
+        p.codec_shared = phase == 1;
+        g_audio.set_caps(p);
+        // Not a wake() call (that is the machine's private transition): withhold
+        // the rest request for this pass and let update() bring the codec up. From
+        // then on sleep() leaves it powered, which is the state being measured.
+        if (phase == 1) demand.asked = false;
+        power_log_note(phase == 1 ? "probe B: codec left up at rest" : "probe A: codec closed at rest");
+      }
+    }
+    g_last_demand = demand;
     const bool was_idle = g_audio.idle();
     apply_actions(g_audio.update(demand));
     if (was_idle && !g_audio.idle()) {
       ESP_LOGI(TAG, "idle left: %s", g_key_while_idle ? "a key" : "work");
     }
+    if (!g_audio.idle()) g_rest_since_ms = 0;
+    else if (g_rest_since_ms == 0) g_rest_since_ms = now;
     g_key_while_idle = false;
     // The screens' heartbeat: the recording counter, the playback position and
     // the panel's own redraw request. Nothing here runs on a timer of its own.
@@ -1640,9 +1735,13 @@ extern "C" void app_main(void) {
     // and what keeps the port alive - so the device keeps its own record and the
     // person reads it back with `powerlog` when it is plugged in again.
     static uint32_t next_power_log = 0;
-    if (next_power_log == 0) next_power_log = now + 60000;
+    // Ten minutes in the field: a row a minute is 1440 card writes and status
+    // builds a day for a device that is meant to last one. A bench or a probe run
+    // puts it back to a minute, which is what a two-hour slope needs.
+    const uint32_t log_every = (g_probe_on || g_bench_log) ? 60000 : g_power_log_ms;
+    if (next_power_log == 0) next_power_log = now + log_every;
     if (static_cast<int32_t>(now - next_power_log) >= 0) {
-      next_power_log = now + 60000;
+      next_power_log = now + log_every;
       if (FILE* f = std::fopen("/sdcard/hg-power.log", "a")) {
         const std::string st = g_runtime.console("status");
         const bool usb = g_latch.external_power().value_or(false);
@@ -1656,9 +1755,18 @@ extern "C" void app_main(void) {
         const auto mix = hgp::EspSystem::light_sleep_wakes();
         const unsigned long long manual_ms = static_cast<unsigned long long>(g_manual_sleep_us / 1000);
         g_manual_sleep_us = 0;
+        // The audio path is the largest switchable load on this board, so the row
+        // says where it stands. Without it, two runs that disagreed about the idle
+        // drain by 20 mA could not be told apart after the fact.
+        const char* path = g_audio.idle() ? "idle" : (g_audio.awake() ? "awake" : "asleep");
         std::fprintf(f,
-                     "%lu usb=%d msleep=%llu slept=%lu asleep=%lu shortest=%lu longest=%lu w_timer=%lu w_gpio=%lu ab=%d %s\n",
-                     static_cast<unsigned long>(now / 1000), usb ? 1 : 0, manual_ms,
+                     "%lu usb=%d phase=%c audio=%s codec=%s rest=%lu msleep=%llu slept=%lu asleep=%lu "
+                     "shortest=%lu longest=%lu w_timer=%lu w_gpio=%lu ab=%d %s\n",
+                     static_cast<unsigned long>(now / 1000), usb ? 1 : 0,
+                     g_probe_on ? (g_probe_phase == 1 ? 'B' : 'A') : '-', path,
+                     g_audio.codec_closed() ? "closed" : "open",
+                     static_cast<unsigned long>(g_audio.idle() && g_rest_since_ms ? (now - g_rest_since_ms) / 1000 : 0),
+                     manual_ms,
                      static_cast<unsigned long>(hgp::EspSystem::slept_ms_total()),
                      static_cast<unsigned long>(mix.asleep_ms), static_cast<unsigned long>(mix.shortest_ms),
                      static_cast<unsigned long>(mix.longest_ms), static_cast<unsigned long>(mix.timer),

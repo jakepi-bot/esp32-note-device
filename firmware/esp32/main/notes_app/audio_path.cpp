@@ -62,7 +62,13 @@ PathActions AudioPath::wake() {
 PathActions AudioPath::update(const PathDemand& d) {
   if (state_ == PathState::Asleep) return {};
   capturing_ = d.capturing;
-  playing_ = d.playing || playing_;
+  // A level, not a latch. It was a latch, and a one-way one: nothing in the
+  // firmware clears it, so after the first playback the device could never rest
+  // again - the codec and the panel rail stayed powered through every sleep for
+  // the rest of the run. That is the load the night measured, and it is why the
+  // same build that went flat in an A/B test drained 320 mAh the next night: the
+  // A/B ran before anything had played.
+  playing_ = d.playing;
   if (state_ == PathState::Awake) {
     if (!may_rest(d)) return {};
     return rest();

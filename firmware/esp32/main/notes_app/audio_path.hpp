@@ -90,6 +90,10 @@ class AudioPath {
   // load on this board. The power log reports it so a night of rows proves the
   // rest state instead of assuming the idle branch ran.
   bool codec_closed() const { return codec_closed_; }
+  bool latched_playing() const { return playing_; }
+  bool latched_capturing() const { return capturing_; }
+  // A bench phase flips this between runs to measure what the codec costs at rest.
+  void set_caps(const PathCaps& caps) { caps_ = caps; }
 
   // The loop's one call. From the demand, decide whether this pass may rest:
   // Idle -> (needs both a still device and no cable), Awake stays Awake while

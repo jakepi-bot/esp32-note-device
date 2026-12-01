@@ -4,6 +4,7 @@
 #include "driver/usb_serial_jtag.h"
 #include "esp_adc/adc_cali_scheme.h"
 #include "esp_log.h"
+#include "esp_sleep.h"
 #include "esp_timer.h"
 
 namespace hgp {
@@ -186,6 +187,12 @@ void LatchPower::hold_through_deep_sleep() {
   gpio_set_level(pin, 1);
   gpio_hold_en(pin);
   gpio_deep_sleep_hold_en();
+  // The pad hold lives in the RTC IO domain, and deep sleep switches that domain
+  // off by default unless a wake source asks for it. With it goes the level the
+  // latch needs, so the board powers itself down at entry rather than at wake -
+  // which is what every cell test did, while every USB test passed on the cable's
+  // back-feed. Keeping the domain up costs a few microamps.
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
   ESP_LOGI("hg.power", "latch GPIO %d held through deep sleep (pad %d)", cfg_.enable,
            gpio_get_level(pin));
 }

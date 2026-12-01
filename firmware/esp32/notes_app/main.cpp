@@ -1760,9 +1760,10 @@ extern "C" void app_main(void) {
         // drain by 20 mA could not be told apart after the fact.
         const char* path = g_audio.idle() ? "idle" : (g_audio.awake() ? "awake" : "asleep");
         std::fprintf(f,
-                     "%lu usb=%d phase=%c audio=%s codec=%s rest=%lu msleep=%llu slept=%lu asleep=%lu "
+                     "%lu t=%lld usb=%d phase=%c audio=%s codec=%s rest=%lu msleep=%llu slept=%lu asleep=%lu "
                      "shortest=%lu longest=%lu w_timer=%lu w_gpio=%lu ab=%d %s\n",
-                     static_cast<unsigned long>(now / 1000), usb ? 1 : 0,
+                     static_cast<unsigned long>(now / 1000),
+                     static_cast<long long>(std::time(nullptr)), usb ? 1 : 0,
                      g_probe_on ? (g_probe_phase == 1 ? 'B' : 'A') : '-', path,
                      g_audio.codec_closed() ? "closed" : "open",
                      static_cast<unsigned long>(g_audio.idle() && g_rest_since_ms ? (now - g_rest_since_ms) / 1000 : 0),

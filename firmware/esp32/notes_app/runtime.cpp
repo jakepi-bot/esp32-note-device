@@ -42,6 +42,9 @@ constexpr uint32_t kSdRetryFastMs = 5000;
 constexpr uint8_t kSdFastProbes = 12;
 // The retention rule's own clocks, as on the Hermes build.
 constexpr uint32_t kRetentionMs = 300000;
+// No byte of an upload for this long is a dead attempt, not a slow one: the socket
+// timeout is 5 s, so a live transfer always shows movement well inside it.
+constexpr uint32_t kSyncStallMs = 20000;
 constexpr uint32_t kRetentionLowMs = 60000;
 constexpr uint32_t kBatteryMs = 30000;
 // While the UI is idle the same two jobs run every five minutes instead: a card
@@ -1015,14 +1018,34 @@ void Runtime::begin_sync(uint32_t now) {
       notify_upload();
     }
     mode_ = Mode::Syncing;
+    sync_seen_sent_ = uploader_.sent();
+    sync_progress_at_ = now;
     ESP_LOGI(TAG, "uploading %s (%s)", id.c_str(), notes::human_bytes(meta_.bytes).c_str());
     return;
   }
 }
 
 void Runtime::step_sync(uint32_t now) {
-  const auto step = uploader_.step();
-  if (step == notes::Uploader::Step::Running) return;
+  notes::Uploader::Step step = uploader_.step();
+  if (step == notes::Uploader::Step::Running) {
+    // A transfer that stops moving must not hold the note, the network window or
+    // the whole device. It did: 21 MB sat at the same byte count for minutes,
+    // `mode` stayed syncing, the runtime stayed busy, and every key was ignored
+    // until the note was deleted by hand. No progress for long enough is a failed
+    // attempt, and a failed attempt is something the retry path already knows.
+    const uint32_t sent = uploader_.sent();
+    if (sent != sync_seen_sent_) {
+      sync_seen_sent_ = sent;
+      sync_progress_at_ = now;
+      return;
+    }
+    if (sync_progress_at_ == 0) sync_progress_at_ = now;
+    if (now - sync_progress_at_ <= kSyncStallMs) return;
+    ESP_LOGW(TAG, "upload %s: no progress for %u ms, dropping this attempt", sync_id_.c_str(),
+             static_cast<unsigned>(kSyncStallMs));
+    uploader_.cancel();
+    step = notes::Uploader::Step::Retry;
+  }
 
   const std::string id = sync_id_;
   mode_ = Mode::Idle;
@@ -1519,6 +1542,18 @@ std::string Runtime::console(std::string_view args) {
     const std::string iso = notes::iso8601_utc(now_s);
     std::snprintf(stamp, sizeof stamp, "%s", iso.c_str());
     return std::string("@clock ") + (clock_ok() ? "set" : "not set") + ", " + stamp;
+  }
+  if (cmd == "abort") {
+    // The escape hatch the stuck upload needed: `notes delete` refuses a note the
+    // uploader holds, and nothing else could make it let go.
+    if (sync_id_.empty()) return "@ok nothing is uploading";
+    const std::string id = sync_id_;
+    uploader_.cancel();
+    sync_id_.clear();
+    sync_part_ = 0;
+    mode_ = Mode::Idle;
+    retry_waiting_ = false;
+    return "@ok stopped the upload of " + id;
   }
   if (cmd == "poweroff" || cmd == "off") {
     // The same path PWR's hold takes, so a host can prove the flush and the

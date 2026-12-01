@@ -284,6 +284,10 @@ class Runtime {
   // (§2.5): a failed part retries alone, the stored ones are not sent again.
   // Scoped to `sync_part_id_`, so a different note never starts mid-way.
   uint32_t sync_part_ = 0;
+  // Progress watchdog for the current transfer: the uploader can return Running
+  // without moving a byte, and while it does the device is unusable.
+  uint32_t sync_seen_sent_ = 0;
+  uint32_t sync_progress_at_ = 0;
   std::string sync_part_id_;
   bool retry_waiting_ = false;
   uint32_t retry_at_ms_ = 0;

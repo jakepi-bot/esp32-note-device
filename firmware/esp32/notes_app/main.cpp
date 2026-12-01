@@ -97,10 +97,12 @@ constexpr uint32_t kIdleWaitMs = 60000;
 // Off by default, and it has to earn its way back on. Deep sleep shuts the flash and
 // PSRAM down, but on this board the supply latch is a GPIO, and the wake is a reset:
 // the pad hold dies with it, the latch opens, and the board is dark before the app
-// can re-drive the pin. Three cell tests ended that way; the USB ones passed only
-// because the cable back-feeds the rail. It needs a wake stub that re-drives the
-// latch in RTC memory before the ROM, and that is not proven. 0 = doze only.
-uint32_t g_deep_idle_ms = 0;
+// can re-drive the pin. That was the RTC IO domain, which deep sleep switches off
+// unless something asks for it: `hold_through_deep_sleep()` now keeps it on, and a
+// two-minute cell hold came back by itself (`deephole end wake=7` in the log).
+// Ten minutes of rest, then deep sleep. PWR wakes it; BOOT cannot, because GPIO0 is
+// the ROM strap. 0 = doze only.
+uint32_t g_deep_idle_ms = 10u * 60u * 1000u;
 constexpr uint32_t kPowerHoldMs = 1500;
 // A power source that changes under the firmware must not read as a finger on
 // PWR for this long: the sense line is part of the power circuit on this board.

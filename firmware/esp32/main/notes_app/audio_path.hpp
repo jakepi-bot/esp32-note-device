@@ -86,6 +86,10 @@ class AudioPath {
   // The I2S channels are disabled. Reading them while they are is the bug that
   // stored an empty note, so the caller asks rather than keeping its own flag.
   bool released() const { return released_; }
+  // Whether the codec chip itself was shut down, which is the largest switchable
+  // load on this board. The power log reports it so a night of rows proves the
+  // rest state instead of assuming the idle branch ran.
+  bool codec_closed() const { return codec_closed_; }
 
   // The loop's one call. From the demand, decide whether this pass may rest:
   // Idle -> (needs both a still device and no cable), Awake stays Awake while

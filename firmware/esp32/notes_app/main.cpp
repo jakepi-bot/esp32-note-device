@@ -94,13 +94,13 @@ constexpr uint32_t kIdleEnterMs = 60000;
 // crystal settling and the loop's own pass. A key still wakes it on its GPIO edge
 // in microseconds, so the person never waits for this timer.
 constexpr uint32_t kIdleWaitMs = 60000;
-// How long the device rests before deep sleep replaces the doze. Light sleep here
-// costs about what being awake costs (a night of 60 s cycles averaged ~29 mA, and
-// its 30 mA charge held the same 8-9 hours awake did), while deep sleep shuts the
-// flash and PSRAM down. It buys that at the price of a cold boot on wake, so a
-// device picked up while it is still warm answers instantly and only one left
-// alone goes under.
-uint32_t g_deep_idle_ms = 600000;
+// Off by default, and it has to earn its way back on. Deep sleep shuts the flash and
+// PSRAM down, but on this board the supply latch is a GPIO, and the wake is a reset:
+// the pad hold dies with it, the latch opens, and the board is dark before the app
+// can re-drive the pin. Three cell tests ended that way; the USB ones passed only
+// because the cable back-feeds the rail. It needs a wake stub that re-drives the
+// latch in RTC memory before the ROM, and that is not proven. 0 = doze only.
+uint32_t g_deep_idle_ms = 0;
 constexpr uint32_t kPowerHoldMs = 1500;
 // A power source that changes under the firmware must not read as a finger on
 // PWR for this long: the sense line is part of the power circuit on this board.
@@ -274,7 +274,11 @@ void power_log_note(const char* what) {
   FILE* f = std::fopen("/sdcard/hg-power.log", "a");
   if (f == nullptr) return;
   const std::string st = g_runtime.console("status");
-  std::fprintf(f, "%lu %s %s\n", static_cast<unsigned long>(g_system.now_ms() / 1000), what, st.c_str());
+  const char* path = g_audio.idle() ? "idle" : (g_audio.awake() ? "awake" : "asleep");
+  std::fprintf(f, "%lu %s audio=%s codec=%s released=%d %s\n",
+               static_cast<unsigned long>(g_system.now_ms() / 1000), what, path,
+               g_audio.codec_closed() ? "closed" : "open", g_audio.released() ? 1 : 0,
+               st.c_str());
   std::fclose(f);
 }
 }  // namespace

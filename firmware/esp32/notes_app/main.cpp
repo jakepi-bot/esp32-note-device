@@ -1549,8 +1549,9 @@ extern "C" void app_main(void) {
       const uint32_t sec = g_deeptest_sec;
       g_deeptest_sec = 0;
       power_log_note("deeptest sleep");
-      esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(sec) * 1000000ULL);
+      if (sec > 0) esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(sec) * 1000000ULL);
       g_latch.hold_through_deep_sleep();
+      esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
       if (g_deeptest_pwr && hgp::board_config().latch_power.key >= 0) {
         char note[64];
         const auto key = static_cast<gpio_num_t>(hgp::board_config().latch_power.key);
@@ -1629,11 +1630,22 @@ extern "C" void app_main(void) {
         // drops and the wake fires at entry. That was the ten-minute cycle: mask=1,
         // cause 7, panel and radio up every time. ext0 and ext1 cannot help here -
         // the GPIO trigger is already taken, so they log a conflict and do nothing.
+        // The light doze above armed a timer wake, and that arm outlives the sleep
+        // it was meant for: deep sleep inherited it and came back every three
+        // minutes (39 boots in one night, every one wake=4). Deep rest is meant to
+        // end on the key alone.
+        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
         if (board_pins.buttons.record >= 0)
           gpio_wakeup_disable(static_cast<gpio_num_t>(board_pins.buttons.record));
         gpio_wakeup_enable(static_cast<gpio_num_t>(board_pins.latch_power.key),
                            GPIO_INTR_LOW_LEVEL);
         g_latch.hold_through_deep_sleep();
+        // Bit 4 set here means a timer survived into the rest and will pull it back
+        // out; bit 7 alone is the key, which is the only thing that should.
+        char armed[48];
+        std::snprintf(armed, sizeof armed, "deep sources=%02x",
+                      static_cast<unsigned>(esp_sleep_get_wakeup_causes()));
+        power_log_note(armed);
         esp_deep_sleep_start();  // does not return; the next boot is the wake
       }
       esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(kIdleWaitMs) * 1000);

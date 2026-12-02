@@ -125,14 +125,15 @@ inline constexpr const char* kZzz = "zzz";
 inline constexpr const char* kHint = "hold PWR";
 inline constexpr const char* kHint2 = "2 seconds";
 // The idle face. Not "off": the device is asleep with its radio closed and the
-// panel holding this page, and BOOT is the one key that brings it back - PWR is
-// the latch's own power-off, so naming it here would be a lie.
+// panel holding this page. PWR is the key named here because it is the only one
+// that reaches a deep sleep: BOOT is the strap pin, and its pull-up dies with the
+// digital domain, so it cannot be armed as a deep-sleep wake source at all.
 // Six characters: "SLEEPING" at the hero size ran off the right edge of the
   // 200 px panel and cut the G (2026-11-29).
   inline constexpr const char* kIdleHint = "ASLEEP";
 // 10 characters: the 18-character line overflowed the 200 px panel and lost
   // its leading "p" on the glass (2026-11-29).
-  inline constexpr const char* kIdleHint2 = "press BOOT";
+  inline constexpr const char* kIdleHint2 = "press PWR";
 }  // namespace sleep
 
 namespace menu {

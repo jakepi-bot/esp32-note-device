@@ -1623,13 +1623,12 @@ extern "C" void app_main(void) {
       if (g_deep_idle_ms != 0 && g_ui.idle() && board_pins.latch_power.key >= 0 &&
           g_latch.external_power() == std::optional<bool>(false) &&
           g_system.now_ms() - last_touch_ms >= g_deep_idle_ms) {
-        // The GPIO wake block, not ext0/ext1: both of those armed RTC pin 0 on this
-        // chip and the device came straight back (wake=7, mask=1, uptime 9 s -> 3 s),
-        // so it never rested and cycled every ten minutes with panel and radio up.
-        // Only PWR may wake this. The start-up call arms both keys for the polled
-        // light sleep, and BOOT is GPIO0: its pull-up is a digital one, so it floats
-        // low in deep sleep and the wake fires at entry. Every row of the overnight
-        // log is the same ten-minute cycle - panel up, radio up, mask=1, cause 7.
+        // Only PWR may wake this. Start-up arms both keys for the polled light
+        // sleep, and on this chip that arm reaches deep sleep too; BOOT is GPIO0,
+        // whose pull-up is a digital one, so it floats low the moment that domain
+        // drops and the wake fires at entry. That was the ten-minute cycle: mask=1,
+        // cause 7, panel and radio up every time. ext0 and ext1 cannot help here -
+        // the GPIO trigger is already taken, so they log a conflict and do nothing.
         if (board_pins.buttons.record >= 0)
           gpio_wakeup_disable(static_cast<gpio_num_t>(board_pins.buttons.record));
         gpio_wakeup_enable(static_cast<gpio_num_t>(board_pins.latch_power.key),
@@ -1763,6 +1762,16 @@ extern "C" void app_main(void) {
     // cannot be watched over the console - the cable is what disables light sleep
     // and what keeps the port alive - so the device keeps its own record and the
     // person reads it back with `powerlog` when it is plugged in again.
+    // What brought this boot up: 4 is the idle timer, 7 a key, 0 a plain reset.
+    // Without it a morning log cannot say whether a night was one sleep or fifty.
+    static bool wake_noted = false;
+    if (!wake_noted) {
+      wake_noted = true;
+      char woke[40];
+      std::snprintf(woke, sizeof woke, "boot wake=%d",
+                    static_cast<int>(esp_sleep_get_wakeup_cause()));
+      power_log_note(woke);
+    }
     static uint32_t next_power_log = 0;
     // Ten minutes in the field: a row a minute is 1440 card writes and status
     // builds a day for a device that is meant to last one. A bench or a probe run

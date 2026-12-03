@@ -22,6 +22,7 @@ using hgn::PathActions;
 using hgn::PathDemand;
 using hgn::PathState;
 using hgp::notes::Capture;
+namespace notes = hgp::notes;
 using hgp::notes::Meta;
 using hgp::notes::NoteState;
 using hgp::notes::Store;
@@ -196,14 +197,17 @@ TEST("idle: a capture from idle lands a note with samples") {
     // The loop's own check, ten times a second: it must not release under us.
     CHECK(!path.update(recording).any());
   }
-  CHECK_EQ(capture.bytes(), uint32_t(2400 * 2 * 5));
+  // 12000 samples is 12000 nibbles: five whole ADPCM blocks are already on the
+  // card before finish() flushes the tail.
+  CHECK_EQ(capture.bytes(), uint32_t(5 * notes::kAdpcmBlockAlign));
   CHECK(capture.finish(meta, error));
-  CHECK_EQ(meta.bytes, 24000u);  // five blocks of 2400 samples, 16-bit mono
+  CHECK_EQ(meta.bytes, uint32_t(5 * notes::kAdpcmBlockAlign +
+                                (4u + (12000u - 5u * notes::kAdpcmSamplesPerBlock) / 2u)));
 
   const std::string wav = store.audio_path(NoteState::Pending, meta.note_id);
   struct stat st{};
   CHECK(stat(wav.c_str(), &st) == 0);
-  CHECK_EQ(static_cast<uint32_t>(st.st_size), 44u + 24000u);
+  CHECK_EQ(static_cast<uint32_t>(st.st_size), notes::kWavHeaderBytes + meta.bytes);
 
   // Stop, then rest again: the same transition the entry took.
   path.end_capture();

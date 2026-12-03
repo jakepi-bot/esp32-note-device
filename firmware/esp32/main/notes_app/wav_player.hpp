@@ -20,9 +20,12 @@ struct WavInfo {
   uint32_t sample_rate = 0;
   uint32_t channels = 0;
   uint32_t bits_per_sample = 0;
-  uint32_t data_bytes = 0;    // PCM payload
-  uint32_t data_offset = 0;   // where the payload starts
-  uint32_t duration_s = 0;    // whole seconds; 0 for an empty payload
+  uint32_t data_bytes = 0;      // payload, compressed or not
+  uint32_t data_offset = 0;     // where the payload starts
+  uint32_t duration_s = 0;      // whole seconds; 0 for an empty payload
+  uint32_t block_align = 0;     // IMA ADPCM block size, 0 for PCM16
+  uint32_t samples_per_block = 0;
+  bool adpcm() const { return block_align != 0; }
 };
 
 class WavReader {
@@ -48,6 +51,12 @@ class WavReader {
   FILE* file_ = nullptr;
   WavInfo info_{};
   uint32_t played_frames_ = 0;
+  // ADPCM decodes a block at a time into this, and read() hands it out in the
+  // caller's chunks. A block is a second's worth at most for our own files.
+  int16_t pcm_[2048] = {};
+  size_t pcm_pos_ = 0;
+  size_t pcm_have_ = 0;
+  bool pcm_end_ = false;
 };
 
 }  // namespace hgp::notes

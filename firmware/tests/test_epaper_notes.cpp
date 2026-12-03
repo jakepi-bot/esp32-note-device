@@ -86,30 +86,33 @@ TEST("the note id is device id, UTC stamp and a counter, and it sorts by time") 
   CHECK_EQ(iso8601_utc(1795140312), std::string("2026-11-20T02:05:12Z"));
 }
 
-TEST("the WAV header is the RIFF PCM16 mono layout the contract sniffs for") {
-  uint8_t h[44];
+TEST("the WAV header is the IMA ADPCM mono layout the contract sniffs for") {
+  uint8_t h[kWavHeaderBytes];
   wav_header(h, 48000);
   CHECK(std::memcmp(h, "RIFF", 4) == 0);
   CHECK(std::memcmp(h + 8, "WAVE", 4) == 0);
   CHECK(std::memcmp(h + 12, "fmt ", 4) == 0);
-  CHECK(std::memcmp(h + 36, "data", 4) == 0);
+  CHECK(std::memcmp(h + 40, "data", 4) == 0);
   const auto le32 = [](const uint8_t* p) {
     return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
   };
   const auto le16 = [](const uint8_t* p) { return uint16_t(p[0]) | (uint16_t(p[1]) << 8); };
-  CHECK_EQ(le32(h + 4), 36u + 48000u);
-  CHECK_EQ(le32(h + 16), 16u);
-  CHECK_EQ(le16(h + 20), uint16_t(1));       // PCM
+  CHECK_EQ(le32(h + 4), 40u + 48000u);       // everything after this field
+  CHECK_EQ(le32(h + 16), 20u);               // fmt chunk size, cbSize included
+  CHECK_EQ(le16(h + 20), uint16_t(0x11));    // IMA ADPCM
   CHECK_EQ(le16(h + 22), uint16_t(1));       // mono
   CHECK_EQ(le32(h + 24), 24000u);            // sample rate
-  CHECK_EQ(le32(h + 28), 48000u);            // byte rate
-  CHECK_EQ(le16(h + 32), uint16_t(2));       // block align
-  CHECK_EQ(le16(h + 34), uint16_t(16));      // bits
-  CHECK_EQ(le32(h + 40), 48000u);            // data size
-  CHECK_EQ(wav_seconds(48000), 1u);
-  CHECK_EQ(wav_seconds(48000 * 5), 5u);
+  CHECK_EQ(le32(h + 28), 12041u);            // 24000 * 1024 / 2041, rounded down
+  CHECK_EQ(le16(h + 32), uint16_t(1024));    // block align
+  CHECK_EQ(le16(h + 34), uint16_t(4));       // bits on the wire
+  CHECK_EQ(le16(h + 36), uint16_t(2));       // cbSize
+  CHECK_EQ(le16(h + 38), uint16_t(2041));    // samples a block
+  CHECK_EQ(le32(h + 44), 48000u);            // data size
+  // Twelve blocks is 24492 samples, a second of 24 kHz audio.
+  CHECK_EQ(wav_seconds(12 * kAdpcmBlockAlign), 1u);
+  CHECK_EQ(wav_seconds(120 * kAdpcmBlockAlign), 10u);
   CHECK_EQ(wav_seconds(0), 0u);
-  CHECK_EQ(wav_seconds(48000 + 47999), 1u);  // a short note still says one second
+  CHECK_EQ(wav_seconds(kAdpcmBlockAlign), 1u);  // a short note still says one second
 }
 
 TEST("note.json round-trips every field the uploader resends") {
@@ -368,25 +371,29 @@ TEST("a recording becomes a WAV file plus note.json, and an abort leaves nothing
   CHECK(capture.start(store, m.note_id, 300, error));
   std::vector<int16_t> block(2400, 1000);  // 100 ms at 24 kHz
   for (int i = 0; i < 10; ++i) capture.feed(block.data(), block.size());
-  CHECK_EQ(capture.bytes(), uint32_t(2400 * 2 * 10));
+  // 24000 samples at 4 bits each: 11 whole blocks are on the card before the
+  // tail block is flushed by finish().
+  CHECK_EQ(capture.bytes(), uint32_t(11 * kAdpcmBlockAlign));
   CHECK_EQ(capture.seconds(), 1u);
   CHECK(capture.finish(m, error));
 
   const std::string wav = store.audio_path(NoteState::Pending, m.note_id);
   struct stat st{};
   CHECK(stat(wav.c_str(), &st) == 0);
-  CHECK_EQ(static_cast<uint32_t>(st.st_size), 44u + 48000u);
+  // 11 full blocks plus a short tail block: 4 header bytes + a nibble a sample.
+  const uint32_t tail = 4u + (24000u - 11u * kAdpcmSamplesPerBlock - 1u) / 2u;
+  CHECK_EQ(m.bytes, uint32_t(11 * kAdpcmBlockAlign + tail));
+  CHECK_EQ(static_cast<uint32_t>(st.st_size), kWavHeaderBytes + m.bytes);
   CHECK(stat((wav + ".part").c_str(), &st) != 0);
-  CHECK_EQ(m.bytes, 48000u);
   CHECK_EQ(m.duration_s, 1u);
 
   const std::string bytes = read_file(wav);
-  CHECK(bytes.size() == 44 + 48000);
+  CHECK(bytes.size() == kWavHeaderBytes + m.bytes);
   CHECK(bytes.compare(0, 4, "RIFF") == 0);
   // The header was patched at the end: the data size in it matches the file.
-  const uint32_t data_size = uint32_t(uint8_t(bytes[40])) | (uint32_t(uint8_t(bytes[41])) << 8) |
-                             (uint32_t(uint8_t(bytes[42])) << 16) | (uint32_t(uint8_t(bytes[43])) << 24);
-  CHECK_EQ(data_size, 48000u);
+  const uint32_t data_size = uint32_t(uint8_t(bytes[44])) | (uint32_t(uint8_t(bytes[45])) << 8) |
+                             (uint32_t(uint8_t(bytes[46])) << 16) | (uint32_t(uint8_t(bytes[47])) << 24);
+  CHECK_EQ(data_size, m.bytes);
 
   // An aborted recording leaves no folder behind.
   Meta other = m;
@@ -398,7 +405,7 @@ TEST("a recording becomes a WAV file plus note.json, and an abort leaves nothing
   CHECK(stat(store.note_dir(NoteState::Pending, other.note_id).c_str(), &st) != 0);
 }
 
-TEST("a recording stops at its cap, never at a partial sample") {
+TEST("a recording stops at its cap, never past a whole block") {
   TempDir dir;
   Store store(dir.path);
   CHECK(store.ensure());
@@ -406,11 +413,13 @@ TEST("a recording stops at its cap, never at a partial sample") {
   m.note_id = make_note_id(m.device_id, 1795140312, 9);
   Capture capture;
   std::string error;
-  CHECK(capture.start(store, m.note_id, 10, error));  // 10 s cap
+  CHECK(capture.start(store, m.note_id, 10, error));  // 10 s cap = 120000 bytes
   std::vector<int16_t> block(24000, 5);               // one second
   for (int i = 0; i < 12; ++i) capture.feed(block.data(), block.size());
   CHECK(capture.full());
-  CHECK_EQ(capture.bytes(), uint32_t(24000 * 2 * 10));
+  // The cap lands on a block boundary: 117 blocks is the most that fits in
+  // 120000 bytes, and the next block would overrun it.
+  CHECK_EQ(capture.bytes(), uint32_t(117 * kAdpcmBlockAlign));
   CHECK(capture.finish(m, error));
   CHECK_EQ(m.duration_s, 10u);
   CHECK(store.discard(NoteState::Pending, m.note_id));
@@ -418,9 +427,10 @@ TEST("a recording stops at its cap, never at a partial sample") {
 }
 
 TEST("a note past the old 15 minute and 32 MiB caps keeps its real length") {
-  // 1200 s at 24 kHz PCM16 mono is 57.6 MB: past the old kMaxDurationS (900 s)
-  // and past the old kMaxNoteBytes (32 MiB), so this is the note the firmware
-  // used to cut short twice over. A 24 h cap must let it through untouched.
+  // 1200 s at 24 kHz IMA ADPCM is 14.4 MB. It was 57.6 MB as PCM16: past the old
+  // kMaxDurationS (900 s) and the old kMaxNoteBytes (32 MiB) both, which is why
+  // this note used to be cut short twice over. A 24 h cap must pass it whole -
+  // and ADPCM now keeps it well under the old size ceiling too.
   TempDir dir;
   Store store(dir.path);
   CHECK(store.ensure());
@@ -434,8 +444,11 @@ TEST("a note past the old 15 minute and 32 MiB caps keeps its real length") {
   CHECK(!capture.full());  // 20 min is nowhere near the byte ceiling
   CHECK(capture.finish(m, error));
   CHECK_EQ(m.duration_s, 1200u);  // not clamped to 900
-  CHECK_EQ(m.bytes, uint32_t(1200u * kSampleRate * 2u));
-  CHECK(m.bytes > 32u * 1024u * 1024u);
+  // Half a byte a sample, plus one short tail block.
+  const uint32_t blocks = 1200u * kSampleRate / kAdpcmSamplesPerBlock;
+  CHECK_EQ(m.bytes, uint32_t(blocks * kAdpcmBlockAlign +
+                             (4u + (1200u * kSampleRate - blocks * kAdpcmSamplesPerBlock) / 2u)));
+  CHECK(m.bytes < 32u * 1024u * 1024u);  // a quarter of what PCM16 cost
   CHECK_EQ(capture.seconds(), 1200u);  // the wav_seconds the screen reports
   CHECK(store.discard(NoteState::Pending, m.note_id));
 }
@@ -472,8 +485,8 @@ TEST("a note's budget is the card's free space less the reserve, capped at the c
   // with the ceiling plus the reserve free is held to kMaxNoteFileBytes.
   CHECK_EQ(note_budget_bytes(kMaxNoteBytes), uint64_t(kMaxNoteBytes - kNoteReserveBytes));
   CHECK_EQ(note_budget_bytes(4ull * 1024ull * 1024ull * 1024ull), kMaxNoteFileBytes);
-  // Always a whole sample, so the file the count describes is a WAV.
-  CHECK_EQ(note_budget_bytes(300ull * 1024ull * 1024ull + 1) % 2, uint64_t(0));
+  // Always a whole ADPCM block, so the count describes a file that is blocks.
+  CHECK_EQ(note_budget_bytes(300ull * 1024ull * 1024ull + 1) % kAdpcmBlockAlign, uint64_t(0));
 }
 
 TEST("a note started on a nearly full card is capped by the card, and commits what it holds") {
@@ -488,22 +501,25 @@ TEST("a note started on a nearly full card is capped by the card, and commits wh
   std::string error;
   CHECK(capture.start(store, m.note_id, kMaxDurationS, 300ull * 1024ull * 1024ull, error));
   CHECK_EQ(capture.budget_bytes(), uint64_t(44ull * 1024ull * 1024ull));
-  CHECK_EQ(capture.cap_seconds(), 961u);  // 44 MiB at 48 KB/s
+  // 44 MiB at 12 KB/s (4 bits a sample at 24 kHz) is just over an hour.
+  CHECK_EQ(capture.cap_seconds(), 3832u);
   // Feed past the budget: the capture lands exactly on it and says it is full.
+  // 4000 s of audio is 48 MB as PCM16 - past the 44 MiB cap - and 24 MB as
+  // ADPCM, so the feeds go well past what the budget allows either way.
   std::vector<int16_t> second(kSampleRate, 300);  // one second at 24 kHz
-  for (int i = 0; i < 1000; ++i) capture.feed(second.data(), second.size());
+  for (int i = 0; i < 4000; ++i) capture.feed(second.data(), second.size());
   CHECK(capture.full());
   CHECK_EQ(capture.budget_bytes(), uint64_t(44ull * 1024ull * 1024ull));
   CHECK_EQ(capture.bytes(), uint32_t(44ull * 1024ull * 1024ull));
   CHECK(capture.finish(m, error));
   CHECK_EQ(m.bytes, uint32_t(44ull * 1024ull * 1024ull));
-  CHECK_EQ(m.duration_s, 961u);  // the real length, not the setting's 24 h
+  CHECK_EQ(m.duration_s, 3832u);  // the real length, not the setting's 24 h
   // The header agrees with the file: the note is whole, and playable.
   const std::string wav = read_file(store.audio_path(NoteState::Pending, m.note_id));
-  CHECK_EQ(wav.size(), size_t(44 + 44ull * 1024ull * 1024ull));
+  CHECK_EQ(wav.size(), size_t(kWavHeaderBytes + 44ull * 1024ull * 1024ull));
   CHECK(wav.compare(0, 4, "RIFF") == 0);
-  CHECK_EQ(uint32_t(uint8_t(wav[40])) | (uint32_t(uint8_t(wav[41])) << 8) |
-               (uint32_t(uint8_t(wav[42])) << 16) | (uint32_t(uint8_t(wav[43])) << 24),
+  CHECK_EQ(uint32_t(uint8_t(wav[44])) | (uint32_t(uint8_t(wav[45])) << 8) |
+               (uint32_t(uint8_t(wav[46])) << 16) | (uint32_t(uint8_t(wav[47])) << 24),
            uint32_t(44ull * 1024ull * 1024ull));
   struct stat st{};
   CHECK(stat((store.audio_path(NoteState::Pending, m.note_id) + ".part").c_str(), &st) != 0);
@@ -578,7 +594,7 @@ TEST("a card that fills mid-note commits what it holds instead of failing the no
   sigemptyset(&ignore.sa_mask);
   CHECK(sigaction(SIGXFSZ, &ignore, &old_action) == 0);
   struct rlimit limit = old_limit;
-  limit.rlim_cur = 44 + 96000;  // the header and two seconds of audio
+  limit.rlim_cur = kWavHeaderBytes + 96000;  // the header and about eight seconds
   CHECK(setrlimit(RLIMIT_FSIZE, &limit) == 0);
 
   std::vector<int16_t> second(kSampleRate, 400);
@@ -597,12 +613,12 @@ TEST("a card that fills mid-note commits what it holds instead of failing the no
   CHECK(m.bytes > 0);
   CHECK(m.bytes <= 96000 + 2);
   CHECK(m.bytes < uint32_t(30u * kSampleRate * 2u));  // short, and honest about it
-  CHECK_EQ(m.duration_s, 2u);
+  CHECK_EQ(m.duration_s, 8u);
   const std::string wav = read_file(store.audio_path(NoteState::Pending, m.note_id));
-  CHECK_EQ(wav.size(), size_t(44 + m.bytes));
+  CHECK_EQ(wav.size(), size_t(kWavHeaderBytes + m.bytes));
   // The header names the bytes the file really holds, so the note plays.
-  CHECK_EQ(uint32_t(uint8_t(wav[40])) | (uint32_t(uint8_t(wav[41])) << 8) |
-               (uint32_t(uint8_t(wav[42])) << 16) | (uint32_t(uint8_t(wav[43])) << 24),
+  CHECK_EQ(uint32_t(uint8_t(wav[44])) | (uint32_t(uint8_t(wav[45])) << 8) |
+               (uint32_t(uint8_t(wav[46])) << 16) | (uint32_t(uint8_t(wav[47])) << 24),
            m.bytes);
   struct stat part{};
   CHECK(stat((store.audio_path(NoteState::Pending, m.note_id) + ".part").c_str(), &part) != 0);
@@ -695,13 +711,15 @@ TEST("a capture under a quarter second is discarded: no file, no note.json, no p
   Meta m = sample_meta();
   m.note_id = make_note_id(m.device_id, 1795140312, 31);
 
-  // A tap let go after one 100 ms block: a WAV header and 4,800 bytes of audio.
+  // A tap let go after one 100 ms block: 2400 samples, which is one whole ADPCM
+  // block on the card and 359 samples still in hand - under the quarter second
+  // the store keeps, so the note is discarded.
   Capture capture;
   std::string error;
   CHECK(capture.start(store, m.note_id, 300, error));
   std::vector<int16_t> block(2400, 900);  // 100 ms at 24 kHz
   capture.feed(block.data(), block.size());
-  CHECK_EQ(capture.bytes(), uint32_t(4800));
+  CHECK_EQ(capture.bytes(), uint32_t(kAdpcmBlockAlign));
   CHECK(!capture.finish(m, error));
   CHECK(capture.discarded());  // the object's answer: not a card fault
   CHECK_EQ(error, std::string("no audio"));
@@ -732,11 +750,10 @@ TEST("a capture under a quarter second is discarded: no file, no note.json, no p
   silent.abort();
 }
 
-TEST("a capture one sample under the stop line is discarded, never committed") {
-  // The rule is `data_bytes < kMinNoteDataBytes`, so the boundary has two
-  // sides and both are load-bearing: 11,998 bytes (one PCM16 sample short) is
-  // not a note, and 12,000 exactly is (the test above keeps that one). This
-  // side catches the line being lowered, the kept side catches it raised.
+TEST("a capture under the stop line is discarded, never committed") {
+  // The rule is `data_bytes < kMinNoteDataBytes`, now 3000 bytes (0.25 s of 4-bit
+  // audio at 24 kHz). Two whole blocks plus a short tail is 2,911: under the
+  // line, so it is discarded. This side catches the line being lowered.
   TempDir dir;
   Store store(dir.path);
   CHECK(store.ensure());
@@ -746,9 +763,9 @@ TEST("a capture one sample under the stop line is discarded, never committed") {
   Capture capture;
   std::string error;
   CHECK(capture.start(store, m.note_id, 300, error));
-  std::vector<int16_t> short_by_one(kMinNoteDataBytes / 2 - 1, 800);  // 11,998 B
-  capture.feed(short_by_one.data(), short_by_one.size());
-  CHECK_EQ(capture.bytes(), kMinNoteDataBytes - 2);
+  std::vector<int16_t> under(5800, 800);  // two blocks, 1,718 samples in hand
+  capture.feed(under.data(), under.size());
+  CHECK_EQ(capture.bytes(), uint32_t(2 * kAdpcmBlockAlign));
   CHECK(!capture.finish(m, error));
   CHECK(capture.discarded());
   CHECK_EQ(error, std::string("no audio"));
@@ -764,7 +781,7 @@ TEST("the shortest note finish() keeps is past the uploader's no-audio line, so 
   // at stop, and kMinAudioBytes is the uploader's own "no recording" line whose
   // quarantine sweep moves a pending note to failed/. As long as the stop line
   // is above the sweep line, a note that exists was never empty.
-  CHECK_EQ(kMinNoteDataBytes, uint32_t(12000));  // 0.25 s at 24 kHz PCM16 mono
+  CHECK_EQ(kMinNoteDataBytes, uint32_t(3000));  // 0.25 s of ADPCM at 24 kHz
   CHECK(kMinNoteDataBytes > kMinAudioBytes);
   CHECK(plan_upload(44 + kMinNoteDataBytes) == QueueAction::Upload);
 
@@ -776,14 +793,13 @@ TEST("the shortest note finish() keeps is past the uploader's no-audio line, so 
   Capture capture;
   std::string error;
   CHECK(capture.start(store, m.note_id, 300, error));
-  std::vector<int16_t> block(2400, 700);                                 // 100 ms
-  for (int i = 0; i < 2; ++i) capture.feed(block.data(), block.size());  // 9,600 B
-  std::vector<int16_t> tail(1200, 700);                                  // +2,400 B = 12,000
-  capture.feed(tail.data(), tail.size());
-  CHECK_EQ(capture.bytes(), kMinNoteDataBytes);
-  CHECK(capture.finish(m, error));  // exactly the line: kept
+  std::vector<int16_t> block(7200, 700);  // 0.3 s: three whole blocks and a tail
+  capture.feed(block.data(), block.size());
+  CHECK_EQ(capture.bytes(), uint32_t(3 * kAdpcmBlockAlign));
+  CHECK(capture.finish(m, error));  // past the line: kept
   CHECK(!capture.discarded());
-  CHECK_EQ(m.bytes, kMinNoteDataBytes);
+  const uint32_t tail_samples = 7200u - 3u * kAdpcmSamplesPerBlock;
+  CHECK_EQ(m.bytes, uint32_t(3 * kAdpcmBlockAlign + 4u + (tail_samples - 1u) / 2u));
   CHECK_EQ(m.duration_s, 1u);  // the contract's floor, never 0
 
   // note.json is the commit (the mode writes it after finish()), so a note that
@@ -791,7 +807,7 @@ TEST("the shortest note finish() keeps is past the uploader's no-audio line, so 
   CHECK(store.write_meta(m.note_id, m, error));
   CHECK_EQ(store.pending_ids().size(), size_t(1));
   const uint64_t file = store.audio_bytes(NoteState::Pending, m.note_id);
-  CHECK_EQ(file, uint64_t(44 + kMinNoteDataBytes));
+  CHECK_EQ(file, uint64_t(kWavHeaderBytes + m.bytes));
   CHECK(plan_upload(file) == QueueAction::Upload);  // not Quarantine: no move to failed/
   CHECK_EQ(store.count(NoteState::Failed), uint32_t(0));
 }
@@ -1324,11 +1340,11 @@ TEST("retention's thresholds are exact: exactly 14 days and exactly 10% are stil
 
 namespace {
 
-// A synthetic WAV header that describes `seconds` of PCM16 mono, with only a
+// A synthetic WAV header that describes `seconds` of IMA ADPCM mono, with only a
 // few bytes behind it: the plan is made from the header, never from reading the
 // whole recording, which is what lets these cases run on the host.
 WavLayout header_for(uint32_t seconds, uint32_t rate = kSampleRate) {
-  const uint32_t data = seconds * rate * 2;
+  const uint32_t data = seconds * rate / 2;  // 4 bits a sample
   std::vector<uint8_t> buffer(44 + 64, 0);
   wav_header(buffer.data(), data, rate);
   WavLayout info;
@@ -1368,7 +1384,10 @@ TEST("parts: a part's read stops at the part, not at the end of the recording") 
   const WavLayout info = header_for(359);  // 17,232,000 B at 24 kHz mono 16-bit
   const std::vector<Part> parts = plan_parts(info);
   CHECK_EQ(parts.size(), size_t(2));
-  CHECK_EQ(parts[0].audio_bytes, uint32_t(kPartSeconds * 48000));  // 14,400,000
+  // Five minutes of ADPCM is 3,600,000 bytes, but a part cannot cut a block in
+  // half, so it lands on the last whole 1024-byte block under that: 3,599,360.
+  CHECK_EQ(parts[0].audio_bytes,
+           uint32_t((kPartSeconds * kSampleRate / 2) / kAdpcmBlockAlign * kAdpcmBlockAlign));
   CHECK(info.data_bytes > parts[0].audio_bytes);
 
   // The whole recording read in one go is what the unit did, and it is not this
@@ -1430,17 +1449,20 @@ TEST("parts: one second over five minutes is two parts, the second one second") 
   CHECK_EQ(parts[0].duration_s, uint32_t(300));
   CHECK_EQ(parts[1].duration_s, uint32_t(1));
   CHECK_EQ(parts[1].offset_s, uint32_t(300));
-  CHECK_EQ(parts[1].audio_bytes, uint32_t(kSampleRate * 2));
+  // 301 s of ADPCM is 3,612,000 bytes; the part boundary lands on a block, so
+  // the second part carries the remaining 12,640 bytes (about a second).
+  CHECK_EQ(parts[1].audio_bytes, uint32_t(5 * 60 * kSampleRate / 2 + kSampleRate / 2 -
+                                         parts[0].audio_bytes));
 }
 
 TEST("parts: a part's own header is a complete WAV the hub accepts") {
   const WavLayout info = header_for(12 * 60);
   const std::vector<Part> parts = plan_parts(info);
   const std::string header = part_wav_header(info, parts[1].audio_bytes);
-  CHECK_EQ(header.size(), size_t(44));
+  CHECK_EQ(header.size(), size_t(kWavHeaderBytes));
   CHECK(std::memcmp(header.data(), "RIFF", 4) == 0);
   CHECK(std::memcmp(header.data() + 8, "WAVE", 4) == 0);
-  CHECK(std::memcmp(header.data() + 36, "data", 4) == 0);
+  CHECK(std::memcmp(header.data() + 40, "data", 4) == 0);
   WavLayout probed;
   CHECK(probe_wav_header(reinterpret_cast<const uint8_t*>(header.data()), header.size(), probed));
   CHECK_EQ(probed.data_bytes, parts[1].audio_bytes);

@@ -20,7 +20,10 @@
 
 namespace hgp::notes {
 
-// What the ES8311 records and the contract accepts: 24 kHz PCM16 mono.
+// The codec's rate, and the rate a note reports. The capture keeps 24 kHz; the
+// bytes are saved by the 4-bit IMA ADPCM encoder instead of by resampling, so
+// speech is not band-limited and transcription still sees a 24 kHz source.
+constexpr uint32_t kMicRate = 24000;
 constexpr uint32_t kSampleRate = 24000;
 constexpr uint32_t kChannels = 1;
 constexpr uint32_t kBitsPerSample = 16;
@@ -153,8 +156,17 @@ struct WavLayout {
   uint32_t data_offset = 0;  // first PCM byte in the file
   uint32_t data_bytes = 0;   // PCM bytes after that offset
   uint32_t duration_s = 0;   // whole seconds, rounded up, at least 1
+  // IMA ADPCM, when the file is compressed: bytes a block, and samples in one.
+  uint32_t adpcm_block = 0;
+  uint32_t adpcm_samples = 0;
 
-  uint32_t block_align() const { return channels * (bits / 8); }
+  // The unit a part may not cut in half: one ADPCM block, or one PCM frame.
+  uint32_t block_align() const { return adpcm_block != 0 ? adpcm_block : channels * (bits / 8); }
+  // What a second of the payload costs on the wire.
+  uint32_t bytes_per_second() const {
+    if (adpcm_block != 0) return sample_rate / 2;  // 4 bits a sample, mono
+    return sample_rate * channels * (bits / 8);
+  }
 };
 
 // Parses a WAV header out of `len` bytes that start at the file's first byte.

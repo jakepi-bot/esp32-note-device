@@ -69,30 +69,21 @@ std::string make_note(Store& store, const char* id, const char* recorded_at, uin
                       NoteState where = NoteState::Pending) {
   std::string error;
   store.ensure();
-  if (!store.create_note(id, error)) return {};
-  const std::string part = store.audio_path(NoteState::Pending, id) + ".part";
-  const uint32_t frames = seconds * notes::kSampleRate;
-  uint8_t header[44];
-  notes::wav_header(header, frames * sizeof(int16_t));
-  if (FILE* f = std::fopen(part.c_str(), "wb")) {
-    std::fwrite(header, 1, sizeof header, f);
-    std::vector<int16_t> tone(notes::kSampleRate, 1234);  // 1 s at a time
-    for (uint32_t i = 0; i < seconds; ++i) std::fwrite(tone.data(), sizeof(int16_t), tone.size(), f);
-    std::fclose(f);
-  }
-  std::string final_audio = store.audio_path(NoteState::Pending, id);
-  std::rename(part.c_str(), final_audio.c_str());
+  // Through the capture path, so the file is the IMA ADPCM the device writes.
+  notes::Capture capture;
+  if (!capture.start(store, id, seconds + 5, error)) return {};
+  std::vector<int16_t> tone(notes::kSampleRate, 1234);  // 1 s at a time
+  for (uint32_t i = 0; i < seconds; ++i) capture.feed(tone.data(), tone.size());
 
   Meta meta;
+  if (!capture.finish(meta, error)) return {};
   meta.note_id = id;
   meta.device_id = "hg-test";
   meta.device_name = "test";
   meta.firmware = "0.0.0";
   meta.created_ms = 0;
   meta.recorded_at = recorded_at;
-  meta.duration_s = seconds;
   meta.idempotency_key = id;
-  meta.bytes = frames * sizeof(int16_t);
   if (!store.write_meta(id, meta, error)) return {};
   if (where != NoteState::Pending) store.move(id, NoteState::Pending, where);
   return id;
@@ -824,7 +815,8 @@ TEST("play: the player reads the note's own WAV, header and samples") {
   CHECK(reader.open(store.audio_path(found, "hg-a-20261121T140200-0001"), info));
   CHECK(info.sample_rate == notes::kSampleRate);
   CHECK(info.channels == 1);
-  CHECK(info.bits_per_sample == 16);
+  CHECK(info.bits_per_sample == 4);  // IMA ADPCM on the card
+  CHECK(info.block_align == notes::kAdpcmBlockAlign);
   CHECK(info.duration_s == 3);
 
   int16_t samples[256];

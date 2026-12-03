@@ -50,7 +50,9 @@ void put32(std::string& out, uint32_t v) {
 }
 
 bool wav_format_ok(uint16_t tag, uint16_t channels, uint32_t rate, uint16_t bits) {
-  return tag == 1 && channels == 1 && bits == 16 && rate >= 8000 && rate <= 48000;
+  // 1 is PCM16, 0x11 is the 4-bit IMA ADPCM the capture writes (2026-12-02).
+  if (channels != 1 || rate < 8000 || rate > 48000) return false;
+  return (tag == 1 && bits == 16) || (tag == 0x11 && bits == 4);
 }
 
 }  // namespace
@@ -72,11 +74,10 @@ bool probe_wav_header(const uint8_t* data, size_t len, WavLayout& out) {
       // the hub does when it probes a staged part.
       info.data_offset = static_cast<uint32_t>(body);
       info.data_bytes = size;
-      const uint32_t align = info.block_align();
-      if (align == 0) return false;
-      const uint32_t frames = size / align;
-      info.duration_s = frames / info.sample_rate;
-      if (frames % info.sample_rate) info.duration_s += 1;
+      const uint32_t bps = info.bytes_per_second();
+      if (bps == 0) return false;
+      info.duration_s = size / bps;
+      if (size % bps) info.duration_s += 1;
       if (info.duration_s == 0) info.duration_s = 1;
       out = info;
       return true;
@@ -92,16 +93,20 @@ bool probe_wav_header(const uint8_t* data, size_t len, WavLayout& out) {
       info.sample_rate = rate;
       info.channels = channels;
       info.bits = bits;
+      if (tag == 0x11 && size >= 20) {
+        info.adpcm_block = le16(data + body + 12);
+        info.adpcm_samples = le16(data + body + 18);
+        if (info.adpcm_block < 8 || info.adpcm_samples < 2) return false;
+      }
       have_fmt = true;
     } else if (is_data) {
       if (!have_fmt) return false;
       info.data_offset = static_cast<uint32_t>(body);
       info.data_bytes = size;
-      const uint32_t align = info.block_align();
-      if (align == 0) return false;
-      const uint32_t frames = size / align;
-      info.duration_s = frames / info.sample_rate;
-      if (frames % info.sample_rate) info.duration_s += 1;  // rounded up, like the hub
+      const uint32_t bps = info.bytes_per_second();
+      if (bps == 0) return false;
+      info.duration_s = size / bps;
+      if (size % bps) info.duration_s += 1;  // rounded up, like the hub
       if (info.duration_s == 0) info.duration_s = 1;
       out = info;
       return true;
@@ -114,11 +119,12 @@ bool probe_wav_header(const uint8_t* data, size_t len, WavLayout& out) {
 std::vector<Part> plan_parts(const WavLayout& wav) {
   std::vector<Part> parts;
   const uint32_t align = wav.block_align();
-  if (wav.sample_rate == 0 || wav.data_bytes == 0 || align == 0) {
+  const uint32_t bps = wav.bytes_per_second();
+  if (wav.sample_rate == 0 || wav.data_bytes == 0 || align == 0 || bps == 0) {
     parts.push_back(Part{0, 1, 0, wav.duration_s, wav.data_offset, wav.data_bytes});
     return parts;
   }
-  const uint32_t per_part = kPartSeconds * wav.sample_rate * align;
+  const uint32_t per_part = kPartSeconds * bps;
   uint32_t offset = 0;
   while (offset < wav.data_bytes) {
     uint32_t size = wav.data_bytes - offset;
@@ -135,8 +141,10 @@ std::vector<Part> plan_parts(const WavLayout& wav) {
     Part part;
     part.index = static_cast<uint32_t>(parts.size());
     part.offset_s = part.index * kPartSeconds;
-    part.duration_s = size / align / wav.sample_rate;
-    if (size % (wav.sample_rate * align)) part.duration_s += 1;
+    // Nearest second: a part lands on a block boundary, so it is never exactly
+    // 300 s, and the durations of the parts should still sum to the note's.
+    part.duration_s = (size + bps / 2) / bps;
+    if (part.duration_s == 0) part.duration_s = 1;
     if (part.duration_s == 0) part.duration_s = 1;
     part.audio_offset = wav.data_offset + offset;
     part.audio_bytes = size;
@@ -151,6 +159,28 @@ std::vector<Part> plan_parts(const WavLayout& wav) {
 std::string part_wav_header(const WavLayout& wav, uint32_t audio_bytes) {
   const uint32_t align = wav.block_align();
   std::string header;
+  if (wav.adpcm_block != 0) {
+    // The part is ADPCM like the file it came from, and the hub sniffs the part
+    // by its own header: a PCM header over ADPCM bytes would be refused.
+    header.reserve(48);
+    header += "RIFF";
+    put32(header, 40 + audio_bytes);
+    header += "WAVE";
+    header += "fmt ";
+    put32(header, 20);
+    put16(header, 0x11);  // IMA ADPCM
+    put16(header, static_cast<uint16_t>(wav.channels));
+    put32(header, wav.sample_rate);
+    put32(header, static_cast<uint32_t>(static_cast<uint64_t>(wav.sample_rate) * wav.adpcm_block /
+                                        wav.adpcm_samples));
+    put16(header, static_cast<uint16_t>(wav.adpcm_block));
+    put16(header, 4);
+    put16(header, 2);  // cbSize
+    put16(header, static_cast<uint16_t>(wav.adpcm_samples));
+    header += "data";
+    put32(header, audio_bytes);
+    return header;
+  }
   header.reserve(44);
   header += "RIFF";
   put32(header, 36 + audio_bytes);

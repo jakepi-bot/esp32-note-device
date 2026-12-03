@@ -21,13 +21,22 @@
 #include <string>
 #include <string_view>
 
+#include "notes/adpcm.hpp"
 #include "notes_queue.hpp"
 #include "notes_store.hpp"
 
 namespace hgp::notes {
 
-// The 44-byte canonical WAV header for `data_bytes` of PCM16 mono at 24 kHz.
-void wav_header(uint8_t out[44], uint32_t data_bytes, uint32_t sample_rate = kSampleRate);
+// Notes are written as IMA ADPCM: 4 bits a sample, mono, in 1024-byte blocks of
+// 2041 samples, inside a 48-byte WAV header. A quarter of the bytes of PCM16 with
+// the 24 kHz capture kept (2026-12-02).
+constexpr uint32_t kAdpcmBlockAlign = 1024;
+constexpr uint32_t kAdpcmSamplesPerBlock = 2 * (kAdpcmBlockAlign - 4) + 1;
+constexpr uint32_t kWavHeaderBytes = 48;
+
+// The canonical WAV header for `data_bytes` of IMA ADPCM mono at 24 kHz.
+void wav_header(uint8_t out[kWavHeaderBytes], uint32_t data_bytes,
+                uint32_t sample_rate = kSampleRate);
 
 // The shortest capture worth keeping: a quarter second of audio. A BOOT tap
 // that is released again, or a microphone that delivered nothing, leaves a WAV
@@ -36,8 +45,8 @@ void wav_header(uint8_t out[44], uint32_t data_bytes, uint32_t sample_rate = kSa
 // pending/ (and the uploader's no-recording sweep never sees a fresh one). The
 // number is well past kMinAudioBytes (45), the uploader's own "no audio" line.
 constexpr uint32_t kMinNoteMs = 250;
-constexpr uint32_t kMinNoteDataBytes =
-    kSampleRate * kMinNoteMs / 1000 * kChannels * (kBitsPerSample / 8);
+// ADPCM spends half a byte a sample, so the floor is half the PCM count.
+constexpr uint32_t kMinNoteDataBytes = kSampleRate * kMinNoteMs / 1000 / 2;
 
 // How many whole seconds a WAV of `data_bytes` holds (always at least 1 for a
 // non-empty recording: the contract's duration_seconds floor).
@@ -97,6 +106,16 @@ class Capture {
 
  private:
   void close();
+  // One encoded block, under the cap and through the short-write rules.
+  void write_block(const uint8_t* data, size_t count);
+  // The block being filled, and the coder state that spans blocks.
+  int16_t block_[kAdpcmSamplesPerBlock] = {};
+  uint32_t block_n_ = 0;
+  AdpcmState adpcm_;
+  // The 3:1 decimation's own state: three microphone samples in, one out. It
+  // carries across feed() calls, so no chunk boundary loses a sample.
+  int32_t decim_sum_ = 0;
+  uint32_t decim_have_ = 0;
   // The bytes the file holds, and whether they end on a whole sample.
   uint32_t file_data_bytes() const;
 

@@ -413,6 +413,14 @@ SyncResult classify_response(int http_status) {
   return SyncResult::Retry;
 }
 
+bool hub_assembled(const std::string& body) {
+  // The ingest answers a part with {"assembled":true,...} only when it now
+  // holds every part of the note. A bare 202 means "stored this one", not
+  // "the note is complete"; trusting it stranded a 7-part recording with the
+  // hub holding 1 of 7 while the card called it sent (2026-12-03).
+  return body.find("\"assembled\":true") != std::string::npos;
+}
+
 uint32_t retry_delay_ms(uint32_t attempts) {
   constexpr uint32_t kBaseMs = 5000;
   constexpr uint32_t kCapMs = 300000;

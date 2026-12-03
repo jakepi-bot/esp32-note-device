@@ -126,6 +126,9 @@ enum class SyncResult {
 SyncResult classify_response(int http_status);  // 0 = no response at all
 // 5 s, 10 s, 20 s … capped at 300 s (spec §7.3).
 uint32_t retry_delay_ms(uint32_t attempts);
+// True when the hub's reply says it holds every part of the note. The
+// uploader's final-part Done depends on it.
+bool hub_assembled(const std::string& body);
 
 // The uploader takes a WAV file of at least the 44-byte header plus a sample;
 // anything smaller (or absent) is not audio and never will be. Shared with the

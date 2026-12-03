@@ -613,6 +613,22 @@ Uploader::Step Uploader::step() {
           phase_ = Phase::Hashing;
           return Step::Running;
         }
+        // A 202 on the last part is only the hub taking that part. The note is
+        // sent when the hub says it holds all of them: the stranded note of
+        // 2026-12-03 answered a bare 202 with Done while the hub had one of
+        // seven parts (its earlier partial had been purged host-side), and
+        // the recording sat split between the card and the hub forever.
+        // Without the ingest's assembled flag the note stays pending and the
+        // next attempt re-plans from part 0 (the hub is missing earlier
+        // parts; close() does not zero the part index, so say so here),
+        // re-sending what the hub is missing; its dedupe answers the rest.
+        if (segmented && !hub_assembled(body)) {
+          close();
+          phase_ = Phase::Finished;
+          error_ = "hub did not assemble: " + (body.empty() ? std::string("empty body") : body.substr(0, 96));
+          part_.index = 0;
+          return Step::Retry;
+        }
         close();
         phase_ = Phase::Finished;
         return Step::Done;

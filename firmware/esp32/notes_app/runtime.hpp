@@ -290,6 +290,9 @@ class Runtime {
   uint32_t sync_progress_at_ = 0;
   std::string sync_part_id_;
   bool retry_waiting_ = false;
+  // Failed upload attempts of the current note inside this window; parks the
+  // retry at kSyncParkFails so the station can close instead of hammering.
+  uint8_t sync_fails_ = 0;
   uint32_t retry_at_ms_ = 0;
   std::string stop_error_;
   // The last stop threw the capture away because it held no audio (a tap let

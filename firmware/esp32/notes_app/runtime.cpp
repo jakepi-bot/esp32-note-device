@@ -45,6 +45,13 @@ constexpr uint32_t kRetentionMs = 300000;
 // No byte of an upload for this long is a dead attempt, not a slow one: the socket
 // timeout is 5 s, so a live transfer always shows movement well inside it.
 constexpr uint32_t kSyncStallMs = 20000;
+// Three failed attempts of the same note inside one window is enough radio for
+// a note that is not landing. The retry then parks for a quarter hour: the
+// window can close under it, and a hub that comes back is found on the next
+// one. The drain loop of 2026-12-03 re-sent a 22 MB note every ~36 s for hours
+// because every attempt kept the window's floor moving.
+constexpr uint32_t kSyncParkMs = 900000;
+constexpr uint8_t kSyncParkFails = 3;
 constexpr uint32_t kRetentionLowMs = 60000;
 constexpr uint32_t kBatteryMs = 30000;
 // While the UI is idle the same two jobs run every five minutes instead: a card
@@ -354,6 +361,9 @@ void Runtime::close_net(uint32_t now) {
   net_ = Net::Closed;
   net_until_ms_ = 0;
   net_was_up_ = false;
+  // A new window gets a fresh strike budget: three failed attempts is enough
+  // radio for one window's note, not a property of the note itself.
+  sync_fails_ = 0;
   // The retry clock starts from the close, not from the boot: that is the duty
   // cycle's down half.
   next_net_retry_ms_ = now + (pending_ > 0 ? kNetRetryBusyMs : kNetRetryMs);
@@ -1063,6 +1073,7 @@ void Runtime::step_sync(uint32_t now) {
       ESP_LOGW(TAG, "%s synced but could not be moved to sent/", id.c_str());
     store_.prune_sent();
     attempt_ = 0;
+    sync_fails_ = 0;
     retry_waiting_ = false;
     error_.clear();
     refresh_counts();
@@ -1091,6 +1102,16 @@ void Runtime::step_sync(uint32_t now) {
   retry_waiting_ = true;
   sync_part_ = uploader_.part_index();
   retry_at_ms_ = now + notes::retry_delay_ms(attempt_ + 1);
+  if (++sync_fails_ >= kSyncParkFails) {
+    // A window that keeps failing the same note spends its radio on nothing.
+    // Park the note past the window's own lifetime so the station can close;
+    // the next window (or `notes retry`) picks it up with a fresh budget.
+    sync_fails_ = 0;
+    retry_at_ms_ = now + kSyncParkMs;
+    ESP_LOGW(TAG, "note %s: parking the retry for %u s after %u failed attempts",
+             id.c_str(), static_cast<unsigned>(kSyncParkMs / 1000),
+             static_cast<unsigned>(kSyncParkFails));
+  }
   attempt_ += 1;
   notes::Meta meta = uploader_.meta();
   meta.attempts = attempt_;
@@ -1417,6 +1438,10 @@ std::string Runtime::console(std::string_view args) {
       if (!rest.empty() && rest != id) continue;
       if (store_.move(id, notes::NoteState::Failed, notes::NoteState::Pending)) ++moved;
     }
+    // A human asked: a parked retry goes now, with a fresh strike budget.
+    sync_fails_ = 0;
+    retry_waiting_ = false;
+    retry_at_ms_ = 0;
     refresh_counts();
     return "@ok retried " + std::to_string(moved);
   }

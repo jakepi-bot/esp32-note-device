@@ -1499,6 +1499,17 @@ TEST("parts: the request carries the note identity, where the part sits and its 
                          "|2|3|600") != std::string::npos);
 }
 
+TEST("parts: a bare 202 on the final part is not a sent note") {
+  // The stranded note of 2026-12-03: the hub's partial had been purged, so the
+  // resumed final part drew a plain 202 ("stored this one") while the hub held
+  // one of seven parts. The uploader must treat that as a retry, not a Done.
+  CHECK(!hub_assembled(""));
+  CHECK(!hub_assembled("{\"status\":\"accepted\",\"job_id\":\"a\",\"parts\":1,\"part_count\":7}"));
+  CHECK(!hub_assembled("{\"status\":\"accepted\",\"assembled\":false}"));
+  CHECK(hub_assembled("{\"status\":\"accepted\",\"job_id\":\"a\",\"assembled\":true,"
+                      "\"part_count\":7,\"duration_seconds\":1889}"));
+}
+
 TEST("parts: a retry after part 1 failed starts at part 1, not at the note again") {
   // The device's half of "a failed part retries alone": `Runtime` remembers the
   // part that failed and calls `begin(..., start_part)`, which starts the plan

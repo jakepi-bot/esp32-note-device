@@ -275,6 +275,13 @@ bool g_bench_log = false;
 int g_deep_end_cause = -1;
 int g_wake_report_cause = -1;
 int g_wake_report_left = 0;
+// What ended the last deep sleep, read at boot and reported from the first loop
+// pass (the boot path never logs). -1 means this boot was a power-on or a reset,
+// not a wake, so there is nothing to explain.
+int g_boot_wake_cause = -1;
+uint64_t g_boot_wake_mask = 0;
+int g_boot_pwr_level = -1;      // the PWR pad, as the first lines of boot read it
+bool g_deep_spurious = false;    // a non-key wake ended the last rest: deep is off this boot
 
 namespace {
 // A wake test that needs no cable pull: sleep N seconds, wake, log, repeat. The
@@ -1266,6 +1273,10 @@ extern "C" void app_main(void) {
   // hold on PWR releases it in hardware, so the shutdown below is the graceful
   // path and comes first (flush, close, drop the latch).
   const bool latched = board.latch_power.enabled && g_latch.begin(board.latch_power);
+  // The PWR pad read before anything else drives it: a spurious wake that ended
+  // a rest with the pad already low points at the pad, not at the sleep config.
+  if (latched && board.latch_power.key >= 0)
+    g_boot_pwr_level = gpio_get_level(static_cast<gpio_num_t>(board.latch_power.key));
   // A deep sleep before this one left a pad hold on the latch line; release it or
   // the pin stays frozen at whatever level the last run left.
   if (latched) g_latch.release_deep_sleep_hold();
@@ -1361,6 +1372,14 @@ extern "C" void app_main(void) {
         g_latch.hold_through_deep_sleep();
         esp_deep_sleep_start();  // does not return
       }
+    }
+    // Every boot that a deep sleep ended says what woke it, into the power log
+    // from the first loop pass. A rest the key did not end is the ten-minute
+    // boot loop's signature, and the cause only survives until something reads
+    // it - so it is captured here, at the first line that can.
+    if (esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_UNDEFINED) {
+      g_boot_wake_cause = static_cast<int>(esp_sleep_get_wakeup_cause());
+      g_boot_wake_mask = esp_sleep_get_gpio_wakeup_status();
     }
     // Light sleep disconnects every GPIO it was not told to keep, and this board
     // is latch-powered: without this the battery latch drops mid-sleep, the
@@ -1527,6 +1546,26 @@ extern "C" void app_main(void) {
       power_log_note(what);
       g_deep_end_cause = -1;
     }
+    if (g_boot_wake_cause >= 0) {
+      const int cause = g_boot_wake_cause;
+      const uint64_t mask = g_boot_wake_mask;
+      g_boot_wake_cause = -1;
+      const int key_pin = hgp::board_config().latch_power.key;
+      const bool by_key = cause == static_cast<int>(ESP_SLEEP_WAKEUP_GPIO) && key_pin >= 0 &&
+                          (mask & (1ULL << key_pin)) != 0;
+      char what[96];
+      std::snprintf(what, sizeof what, "deep wake=%d mask=%llx pwr@boot=%d%s", cause,
+                    static_cast<unsigned long long>(mask), g_boot_pwr_level,
+                    by_key ? "" : " spurious");
+      power_log_note(what);
+      if (!by_key) {
+        // A rest that anything other than the key ended is a fault. Deep sleep is
+        // off for the rest of this boot, so a bad pad costs one boot instead of a
+        // ten-minute loop of them; the next finger on a key re-arms it.
+        g_deep_spurious = true;
+        power_log_note("deep rests off this boot");
+      }
+    }
     hgp::Event ev;
     // A resting notes device has nothing to animate: the panel is bistable and
     // the work arrives as an event (a key, a console line, a phone, the clock).
@@ -1625,9 +1664,25 @@ extern "C" void app_main(void) {
       // pin, and a wake with it held comes up in the ROM's download mode. The face
       // already reads ASLEEP, and the panel rail is down by the time this runs.
       const auto& board_pins = hgp::board_config();
-      if (g_deep_idle_ms != 0 && g_ui.idle() && board_pins.latch_power.key >= 0 &&
+      const uint32_t pending_notes = g_runtime.status(g_system.now_ms()).pending;
+      if (g_deep_idle_ms != 0 && !g_deep_spurious && g_ui.idle() &&
+          board_pins.latch_power.key >= 0 && pending_notes == 0 &&
           g_latch.external_power() == std::optional<bool>(false) &&
           g_system.now_ms() - last_touch_ms >= g_deep_idle_ms) {
+        const auto key = static_cast<gpio_num_t>(board_pins.latch_power.key);
+        // Two ways a rest goes wrong at entry, and both cost a boot a minute:
+        // a pad that already reads low (its wake fires at once, and the board
+        // reboot ten minutes later is the loop Jake watched on the bench), and
+        // a doze timer our disable failed to clear. Neither may be entered;
+        // both are logged, and the idle clock restarts so the next attempt is a
+        // full period away, never a fast cycle.
+        if (gpio_get_level(key) == 0) {
+          power_log_note("deep skip: pwr pad low");
+          last_touch_ms = g_system.now_ms();
+        } else if ((esp_sleep_get_wakeup_causes() & (1u << ESP_SLEEP_WAKEUP_TIMER)) != 0) {
+          power_log_note("deep skip: timer still armed");
+          last_touch_ms = g_system.now_ms();
+        } else {
         // Only PWR may wake this. Start-up arms both keys for the polled light
         // sleep, and on this chip that arm reaches deep sleep too; BOOT is GPIO0,
         // whose pull-up is a digital one, so it floats low the moment that domain
@@ -1641,8 +1696,7 @@ extern "C" void app_main(void) {
         esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
         if (board_pins.buttons.record >= 0)
           gpio_wakeup_disable(static_cast<gpio_num_t>(board_pins.buttons.record));
-        gpio_wakeup_enable(static_cast<gpio_num_t>(board_pins.latch_power.key),
-                           GPIO_INTR_LOW_LEVEL);
+        gpio_wakeup_enable(key, GPIO_INTR_LOW_LEVEL);
         g_latch.hold_through_deep_sleep();
         // Bit 4 set here means a timer survived into the rest and will pull it back
         // out; bit 7 alone is the key, which is the only thing that should.
@@ -1651,6 +1705,7 @@ extern "C" void app_main(void) {
                       static_cast<unsigned>(esp_sleep_get_wakeup_causes()));
         power_log_note(armed);
         esp_deep_sleep_start();  // does not return; the next boot is the wake
+        }
       }
       esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(kIdleWaitMs) * 1000);
       const int64_t began_us = esp_timer_get_time();
@@ -1684,6 +1739,7 @@ extern "C" void app_main(void) {
         hgp::events::release(ev);
         if (person) {
           last_touch_ms = g_system.now_ms();
+          g_deep_spurious = false;  // a finger is present: trust the deep rest again
           g_key_while_idle = true;
           // The press that ended the sleep is the wake, not a command. Jake's
           // gesture: one press brings it back, the next one records - and the

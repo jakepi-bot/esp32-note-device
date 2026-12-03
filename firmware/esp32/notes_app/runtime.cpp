@@ -1408,6 +1408,18 @@ std::string Runtime::console(std::string_view args) {
     std::snprintf(head, sizeof head, "@get %lu %u ", off, static_cast<unsigned>(got));
     return std::string(head) + out;
   }
+  if (cmd == "retry") {
+    // A note the uploader gave up on sits in failed/ and nothing in the queue
+    // looks at that folder again. This puts it back in pending/, where the next
+    // window tries it: the audio never left the card, so a retry costs a POST.
+    uint32_t moved = 0;
+    for (const auto& id : store_.ids_with_meta(notes::NoteState::Failed)) {
+      if (!rest.empty() && rest != id) continue;
+      if (store_.move(id, notes::NoteState::Failed, notes::NoteState::Pending)) ++moved;
+    }
+    refresh_counts();
+    return "@ok retried " + std::to_string(moved);
+  }
   if (cmd == "record" || cmd == "start") {
     if (mode_ == Mode::Recording) return "@ok already recording";
     if (pending_record_) return "@ok a recording is already queued for this upload";

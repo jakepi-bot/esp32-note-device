@@ -638,7 +638,11 @@ std::string set_line(std::string_view line) {
     if (!g_storage.set("device_key", value)) return "@error cannot store device_key";
     return "@ok device key stored; reboot to use it";
   }
-  if (key != "server" && key != "token" && key != "name" && key != "notes_url" && key != "timezone")
+  // `wifi_ssid` and `wifi_password` are the setup page's own keys. Accepting them
+  // here is the way back from `wifideinit`, which leaves the station with nothing
+  // to join and no way to put the credentials back but the phone page.
+  if (key != "server" && key != "token" && key != "name" && key != "notes_url" &&
+      key != "timezone" && key != "wifi_ssid" && key != "wifi_password")
     return "@error unknown setting " + key;
   if (!g_storage.set(key, value)) return "@error cannot store " + key;
   if (key == "timezone") g_time.apply_timezone(g_storage);

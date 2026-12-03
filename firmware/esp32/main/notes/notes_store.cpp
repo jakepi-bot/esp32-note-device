@@ -67,6 +67,18 @@ bool Store::make_dir(const std::string& path) {
   return ::mkdir(path.c_str(), 0777) == 0;
 }
 
+size_t Store::read_audio_slice(NoteState state, std::string_view id, uint64_t offset, void* out,
+                               size_t len) {
+  if (!out || len == 0) return 0;
+  const std::string path = audio_path(state, id);
+  FILE* f = std::fopen(path.c_str(), "rb");
+  if (!f) return 0;
+  size_t got = 0;
+  if (std::fseek(f, static_cast<long>(offset), SEEK_SET) == 0) got = std::fread(out, 1, len, f);
+  std::fclose(f);
+  return got;
+}
+
 bool Store::exists(const std::string& path) const {
   struct stat st{};
   return stat(path.c_str(), &st) == 0;

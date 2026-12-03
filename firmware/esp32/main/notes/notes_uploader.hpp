@@ -95,6 +95,11 @@ class Uploader {
   int http_status() const { return http_status_; }
   const std::string& error() const { return error_; }
   uint32_t sent() const { return sent_; }        // body bytes written so far (this part)
+  // Headway in bytes, hashing included. The hash pass reads the whole part before
+  // the first byte of body goes out, so a stall check on `sent()` alone reads zero
+  // for the whole of it: a 16 MB note hashed for longer than the stall window and
+  // was cancelled and retried forever, never once opening a socket (2026-12-02).
+  uint32_t worked() const { return (parts_.size() > 1 ? part_read_ : read_) + sent_; }
   uint32_t total() const { return total_; }      // head + audio + tail (this part)
   const Meta& meta() const { return meta_; }
   // The part in flight: 0-based index, how many there are, and whether this

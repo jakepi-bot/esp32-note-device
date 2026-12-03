@@ -70,6 +70,10 @@ class Store {
   // Bytes of one note's `recording.wav`, 0 when the file is missing or empty.
   // `plan_upload()` decides what that means for the queue.
   uint64_t audio_bytes(NoteState state, std::string_view id) const;
+  // One slice of a note's audio, for pulling a note off the card when the radio
+  // cannot reach the ingest host. Returns the bytes read; 0 at or past the end.
+  size_t read_audio_slice(NoteState state, std::string_view id, uint64_t offset, void* out,
+                          size_t len);
   // Free bytes on the volume the note tree lives on. False when the volume will
   // not say (no card, an unmounted tree, a call the platform does not have), in
   // which case the caller must not read the 0 as "the card is full". On the host

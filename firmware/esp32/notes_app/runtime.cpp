@@ -1033,9 +1033,11 @@ void Runtime::step_sync(uint32_t now) {
     // `mode` stayed syncing, the runtime stayed busy, and every key was ignored
     // until the note was deleted by hand. No progress for long enough is a failed
     // attempt, and a failed attempt is something the retry path already knows.
-    const uint32_t sent = uploader_.sent();
-    if (sent != sync_seen_sent_) {
-      sync_seen_sent_ = sent;
+    // Headway, not just sent bytes: hashing a large part is work, and it is the
+    // work a 16 MB note spends its first twenty seconds doing (2026-12-02).
+    const uint32_t moved = uploader_.worked();
+    if (moved != sync_seen_sent_) {
+      sync_seen_sent_ = moved;
       sync_progress_at_ = now;
       return;
     }
@@ -1374,6 +1376,37 @@ std::string Runtime::console(std::string_view args) {
                   clock_ok() ? "set" : "1970", battery_pct_, static_cast<unsigned>(battery_mv_),
                   static_cast<unsigned>(radio_ms_), static_cast<unsigned>(now));
     return buf;
+  }
+  if (cmd == "get") {
+    // `get <id> <offset> <len>`: base64 of the audio, so a note can be pulled off
+    // the card over the console when the radio cannot reach the ingest host. The
+    // queue only deletes a note after the server confirms it, so this never races
+    // an upload - it reads what is still on the card.
+    char name[96] = {0};
+    unsigned long off = 0, want = 0;
+    if (std::sscanf(rest.c_str(), "%95s %lu %lu", name, &off, &want) != 3 || want == 0)
+      return "@error get <id> <offset> <len>";
+    if (want > 8192) want = 8192;
+    static uint8_t raw[8192];
+    size_t got = store_.read_audio_slice(notes::NoteState::Pending, name, off, raw, want);
+    if (got == 0) got = store_.read_audio_slice(notes::NoteState::Sent, name, off, raw, want);
+    if (got == 0) return "@error no bytes at that offset";
+    static const char* kAlphabet =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(got * 4 / 3 + 8);
+    for (size_t i = 0; i < got; i += 3) {
+      const uint32_t v = (static_cast<uint32_t>(raw[i]) << 16) |
+                         (i + 1 < got ? static_cast<uint32_t>(raw[i + 1]) << 8 : 0) |
+                         (i + 2 < got ? static_cast<uint32_t>(raw[i + 2]) : 0);
+      out += kAlphabet[(v >> 18) & 63];
+      out += kAlphabet[(v >> 12) & 63];
+      out += i + 1 < got ? kAlphabet[(v >> 6) & 63] : '=';
+      out += i + 2 < got ? kAlphabet[v & 63] : '=';
+    }
+    char head[64];
+    std::snprintf(head, sizeof head, "@get %lu %u ", off, static_cast<unsigned>(got));
+    return std::string(head) + out;
   }
   if (cmd == "record" || cmd == "start") {
     if (mode_ == Mode::Recording) return "@ok already recording";

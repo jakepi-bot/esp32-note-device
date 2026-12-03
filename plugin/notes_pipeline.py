@@ -27,6 +27,7 @@ transcription path its voice messages use.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import logging
@@ -475,6 +476,32 @@ def _unquote(value: str) -> str:
     return text
 
 
+@contextlib.contextmanager
+def _launch_profile_secret_scope():
+    """The gateway launch profile's secret scope while multiplexing is on.
+
+    The worker pass runs on a timer thread with no per-turn scope, so the
+    summarize step's model access fails closed on the multiplexed gateway
+    (``could not read this profile's OPENCODE_GO_BASE_URL``) — the 8-attempt
+    ladder of 2026-12-03 failed exactly there. The kanban dispatcher binds
+    the launch profile's scope for this shape of background work; the
+    gadget plugin serves the same profile its plugin-data lives under.
+    No-op for single-profile gateways.
+    """
+    from agent.secret_scope import is_multiplex_active, reset_secret_scope, set_secret_scope
+    from hermes_constants import get_hermes_home
+    from tui_gateway.launch_profile_policy import owner_secret_scope
+
+    if not is_multiplex_active():
+        yield
+        return
+    token = set_secret_scope(owner_secret_scope(Path(get_hermes_home())), profile_home=str(get_hermes_home()))
+    try:
+        yield
+    finally:
+        reset_secret_scope(token)
+
+
 # -- the pipeline ----------------------------------------------------------------------
 
 class NotesPipeline:
@@ -538,13 +565,14 @@ class NotesPipeline:
             logger.warning("voice-note inbox unreadable: %s", exc)
             return None
         next_due: Optional[float] = None
-        for entry in entries:
-            due_at = self._due.get(entry.name)
-            if due_at is None or due_at <= self.clock():  # None = not waiting; a time = backoff
-                self._attempt(entry)
+        with _launch_profile_secret_scope():
+            for entry in entries:
                 due_at = self._due.get(entry.name)
-            if due_at is not None:
-                next_due = due_at if next_due is None else min(next_due, due_at)
+                if due_at is None or due_at <= self.clock():  # None = not waiting; a time = backoff
+                    self._attempt(entry)
+                    due_at = self._due.get(entry.name)
+                if due_at is not None:
+                    next_due = due_at if next_due is None else min(next_due, due_at)
         if next_due is None:
             return None
         return max(0.0, next_due - self.clock())

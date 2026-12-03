@@ -340,15 +340,31 @@ def adpcm_to_pcm(audio: bytes | bytearray | memoryview) -> bytes:
 
     The card keeps the compressed form, which is what the device uploads; the
     tree keeps PCM so the vault plays it and the transcriber reads it without
-    caring where it came from.
+    caring where it came from. Output goes to a real file, never a pipe: ffmpeg
+    cannot seek on a pipe, so a piped WAV carries a streaming header (RIFF and
+    data sizes 0xFFFFFFFF) and the parts validation then reads a 300 s part as
+    2**32/48000 s ≈ 89479 s (the stuck 22 MB note of 2026-12-03).
     """
-    done = subprocess.run(
-        ["ffmpeg", "-v", "error", "-f", "wav", "-i", "pipe:0", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"],
-        input=bytes(audio), capture_output=True)
-    if done.returncode != 0 or not done.stdout:
-        raise ValueError("ffmpeg could not decode the ADPCM audio: " +
-                         done.stderr.decode("utf-8", "replace")[:120])
-    return done.stdout
+    fd, out_path = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    try:
+        done = subprocess.run(
+            ["ffmpeg", "-v", "error", "-f", "wav", "-i", "pipe:0",
+             "-c:a", "pcm_s16le", "-y", out_path],
+            input=bytes(audio), capture_output=True)
+        if done.returncode != 0 or not os.path.getsize(out_path):
+            raise ValueError("ffmpeg could not decode the ADPCM audio: " +
+                             done.stderr.decode("utf-8", "replace")[:120])
+        with open(out_path, "rb") as handle:
+            pcm = handle.read()
+        if len(pcm) <= 44:
+            raise ValueError("ffmpeg produced an empty decoding")
+        return pcm
+    finally:
+        try:
+            os.unlink(out_path)
+        except OSError:
+            pass
 
 
 def sniff_codec(audio: bytes | memoryview) -> Optional[str]:

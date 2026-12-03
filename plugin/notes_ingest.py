@@ -59,6 +59,7 @@ import mmap
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -319,6 +320,37 @@ def normalize_recorded_at(raw: str) -> str:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def wav_format_tag(audio: bytes | memoryview) -> int:
+    """The ``fmt `` tag of a RIFF/WAVE, or 0 when there is no fmt chunk."""
+    if len(audio) < 12 or audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
+        return 0
+    pos = 12
+    while pos + 8 <= len(audio):
+        chunk = audio[pos:pos + 4]
+        size = int.from_bytes(audio[pos + 4:pos + 8], "little")
+        if chunk == b"fmt ":
+            body = audio[pos + 8:pos + 8 + size]
+            return int.from_bytes(body[0:2], "little") if len(body) >= 2 else 0
+        pos += 8 + size + (size & 1)
+    return 0
+
+
+def adpcm_to_pcm(audio: bytes | bytearray | memoryview) -> bytes:
+    """Decode an IMA ADPCM WAV to PCM16 with ffmpeg.
+
+    The card keeps the compressed form, which is what the device uploads; the
+    tree keeps PCM so the vault plays it and the transcriber reads it without
+    caring where it came from.
+    """
+    done = subprocess.run(
+        ["ffmpeg", "-v", "error", "-f", "wav", "-i", "pipe:0", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"],
+        input=bytes(audio), capture_output=True)
+    if done.returncode != 0 or not done.stdout:
+        raise ValueError("ffmpeg could not decode the ADPCM audio: " +
+                         done.stderr.decode("utf-8", "replace")[:120])
+    return done.stdout
+
+
 def sniff_codec(audio: bytes | memoryview) -> Optional[str]:
     """``"wav"``/``"opus"`` for audio the contract accepts, else None (§2.3).
 
@@ -339,7 +371,12 @@ def sniff_codec(audio: bytes | memoryview) -> Optional[str]:
                 channels = int.from_bytes(body[2:4], "little")
                 rate = int.from_bytes(body[4:8], "little")
                 bits = int.from_bytes(body[14:16], "little")
-                if fmt != 1 or channels != 1 or bits != 16 or not 8000 <= rate <= 48000:
+                # 1 is PCM16; 0x11 is IMA ADPCM, which the device writes at 4
+                # bits a sample to keep a note a quarter of its bytes. Both are
+                # accepted here and ADPCM is decoded to PCM before it is stored
+                # (2026-12-02).
+                ok = (fmt == 1 and bits == 16) or (fmt == 0x11 and bits == 4)
+                if not ok or channels != 1 or not 8000 <= rate <= 48000:
                     return None
                 return "wav"
             pos += 8 + size + (size & 1)  # chunks are word-aligned
@@ -1098,7 +1135,10 @@ class NotesServer:
         assert part is not None
         directory = self._parts_dir(entry)
         directory.mkdir(parents=True, exist_ok=True)
-        _write_atomic(directory / f"{part.index:03d}.wav", request.audio)
+        audio = request.audio
+        if wav_format_tag(audio) == 0x11:
+            audio = adpcm_to_pcm(audio)
+        _write_atomic(directory / f"{part.index:03d}.wav", audio)
         _fsync_dir(directory)
 
     def _finished_part_answer(self, entry: Path, job_id: str,
@@ -1286,7 +1326,14 @@ class NotesServer:
         self._staging.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(dir=self._staging, prefix=f"{job_id}-"))
         try:
-            _write_durable(staging / f"recording.{request.codec}", request.audio)
+            # A single-part note arrives as the device recorded it: 4-bit IMA
+            # ADPCM since 2026-12-02. The parts path decodes each part
+            # (`_store_part`); this path must match it, so the pipeline and the
+            # vault always see PCM16 whatever the device sent.
+            audio = request.audio
+            if request.codec == "wav" and wav_format_tag(audio) == 0x11:
+                audio = adpcm_to_pcm(audio)
+            _write_durable(staging / f"recording.{request.codec}", audio)
             _write_durable(staging / "note.json", self._note_json(job_id, request))
             _fsync_dir(staging)
             target = self.inbox / job_id

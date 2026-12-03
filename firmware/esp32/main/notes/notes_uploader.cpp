@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <ctime>
@@ -11,6 +12,8 @@
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "hg/crypto.hpp"
 #include "hg/json.hpp"
 
@@ -18,11 +21,96 @@ namespace hgp::notes {
 namespace {
 
 const char* TAG = "hg.notes.up";
+
 // One step's share of the file. The uploader is stepped from the UI task, so this
 // is also how long a key can wait: 64 KB of socket write on a sleeping station is
 // a second or more, 8 KB is a few milliseconds and the loop comes back for the
-// keys (2026-11-24).
+// next key poll. The worker hashes with the same size, so its card reads stay
+// short enough to interleave with a recording on the same bus.
 constexpr size_t kChunk = 16 * 1024;
+
+// ---- The hash worker -------------------------------------------------------
+// `Uploader::step()` runs on the loop's task, and the loop steps it once per
+// pass - about five a second while busy. An inline hash therefore reads one
+// 16 KiB chunk per pass: a five-minute ADPCM part (3.6 MB) spent ~46 s in the
+// hashing phase, every pass of it on the task that polls keys. One worker task
+// hashes the same stream at card speed (~3 s) while the loop only polls the
+// counters below; if the task cannot be started the uploader falls back to the
+// inline chunk loop, so the upload never depends on the worker existing.
+struct HashJob {
+  std::atomic<uint8_t> state{0};  // 0 idle, 1 busy, 2 done, 3 failed
+  std::atomic<uint32_t> read{0};
+  std::atomic<bool> cancel{false};
+  char path[96] = {};
+  uint32_t offset = 0, bytes = 0;
+  std::string seed;  // a segmented part hashes its own WAV header first
+  uint8_t digest[32] = {};
+};
+HashJob g_hash;
+TaskHandle_t g_hash_task = nullptr;
+
+void hash_task(void*) {
+  uint8_t* buf = static_cast<uint8_t*>(heap_caps_malloc(kChunk, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if (!buf) buf = static_cast<uint8_t*>(std::malloc(kChunk));
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    hg::crypto::Sha256 hasher;
+    uint32_t done = 0;
+    bool ok = buf != nullptr;
+    FILE* f = ok ? std::fopen(g_hash.path, "rb") : nullptr;
+    if (!f) ok = false;
+    if (ok && !g_hash.seed.empty())
+      hasher.update(reinterpret_cast<const uint8_t*>(g_hash.seed.data()), g_hash.seed.size());
+    if (ok && g_hash.offset != 0 && std::fseek(f, static_cast<long>(g_hash.offset), SEEK_SET) != 0)
+      ok = false;
+    while (ok && done < g_hash.bytes && !g_hash.cancel.load()) {
+      const size_t want = std::min<size_t>(kChunk, g_hash.bytes - done);
+      const size_t n = std::fread(buf, 1, want, f);
+      if (n == 0) break;  // short file: the uploader's own rule reports it
+      hasher.update(buf, n);
+      done += static_cast<uint32_t>(n);
+      g_hash.read.store(done);
+    }
+    if (f) std::fclose(f);
+    if (g_hash.cancel.load()) {
+      g_hash.state.store(0);
+      continue;
+    }
+    if (ok && done == g_hash.bytes) {
+      const auto d = hasher.finish();
+      std::memcpy(g_hash.digest, d.data(), d.size());
+      g_hash.state.store(2);
+    } else {
+      g_hash.state.store(3);
+    }
+  }
+}
+
+bool hash_worker_start(const char* path, uint32_t offset, uint32_t bytes, const std::string& seed) {
+  if (g_hash.state.load() == 1) return false;  // still chewing the last part: inline
+  if (!g_hash_task) {
+    if (xTaskCreatePinnedToCore(hash_task, "hg-hash", 4096, nullptr, 5, &g_hash_task, 1) != pdPASS) {
+      g_hash_task = nullptr;
+      return false;
+    }
+  }
+  std::snprintf(g_hash.path, sizeof g_hash.path, "%s", path);
+  g_hash.offset = offset;
+  g_hash.bytes = bytes;
+  g_hash.seed.assign(seed);
+  g_hash.read.store(0);
+  g_hash.cancel.store(false);
+  g_hash.state.store(1);
+  xTaskNotifyGive(g_hash_task);
+  return true;
+}
+
+uint8_t hash_worker_state() { return g_hash.state.load(); }
+uint32_t hash_worker_read() { return g_hash.read.load(); }
+void hash_worker_digest(uint8_t out[32]) { std::memcpy(out, g_hash.digest, 32); }
+void hash_worker_stop() {
+  if (g_hash.state.load() == 1) g_hash.cancel.store(true);
+}
 
 // Gathers the response body: the contract's answers are small JSON, and an
 // answer that is not read out would leave the socket unusable for the next
@@ -55,6 +143,7 @@ void Uploader::close_transfer() {
 }
 
 void Uploader::cancel() {
+  hash_worker_stop();  // a cancelled upload leaves no task chewing the card
   close();
   if (buf_) {
     heap_caps_free(buf_);  // heap_caps keeps plain malloc pointers valid too
@@ -152,6 +241,7 @@ bool Uploader::begin_part() {
   part_ = parts_[part_at_];
   part_read_ = 0;
   part_sent_ = 0;
+  hash_started_ = false;  // each part gets its own worker pass (or inline one)
   part_sha256_.clear();
   part_header_.clear();
   hasher_ = hg::crypto::Sha256();
@@ -261,8 +351,39 @@ Uploader::Step Uploader::step() {
   const bool segmented = parts_.size() > 1;
 
   if (phase_ == Phase::Hashing) {
-    // Bounded to this part: a note in parts reads `part_.audio_bytes`, not the
-    // rest of the file (t_666a4273).
+    // The digest covers exactly the bytes the body will: a segmented part is its
+    // own WAV header plus `part_.audio_bytes` of the recording from
+    // `part_.audio_offset`, a single-part note is the whole file from byte 0.
+    if (!hash_started_) {
+      hash_started_ = true;
+      const uint32_t off = segmented ? part_.audio_offset : 0;
+      const uint32_t want = segmented ? part_.audio_bytes : file_bytes_;
+      hash_off_task_ = hash_worker_start(path_.c_str(), off, want,
+                                         segmented ? part_header_ : std::string());
+    }
+    if (hash_off_task_) {
+      // Off the loop's task: poll the worker. Its counter is the headway a stall
+      // check needs - a 16 MB note once hashed past the whole stall window while
+      // `sent()` alone read zero (2026-12-02).
+      const uint8_t state = hash_worker_state();
+      const uint32_t counted = hash_worker_read();
+      if (segmented) part_read_ = counted; else read_ = counted;
+      if (state == 1) return Step::Running;
+      if (state != 2) {
+        phase_ = Phase::Finished;
+        error_ = "cannot read recording.wav";
+        return Step::Retry;
+      }
+      const uint32_t expected = segmented ? part_.audio_bytes : file_bytes_;
+      if (counted != expected) {
+        phase_ = Phase::Finished;
+        error_ = "cannot read recording.wav: stopped at " + std::to_string(counted) + " of " +
+                 std::to_string(expected) + " bytes";
+        return Step::Retry;
+      }
+    } else {
+    // Inline fallback, bounded to this part: a note in parts reads
+    // `part_.audio_bytes`, not the rest of the file (t_666a4273).
     const size_t want = segmented ? part_read_len(part_.audio_bytes, part_read_, kChunk) : kChunk;
     const size_t n = std::fread(buf_, 1, want, file_);
     if (n > 0) {
@@ -286,6 +407,7 @@ Uploader::Step Uploader::step() {
                std::to_string(expected) + " bytes";
       return Step::Retry;
     }
+    }
     // The body is read from this part's first PCM byte: the hash pass has just
     // read the part to its end, and for a segmented note that is not byte 0 of
     // the recording, so the single-part rewind is not enough (t_666a4273).
@@ -295,8 +417,14 @@ Uploader::Step Uploader::step() {
       error_ = "cannot read recording.wav";
       return Step::Retry;
     }
-    const auto digest = hasher_.finish();
-    part_sha256_ = hg::crypto::hex(digest.data(), digest.size());
+    if (hash_off_task_) {
+      uint8_t raw[32];
+      hash_worker_digest(raw);
+      part_sha256_ = hg::crypto::hex(raw, sizeof raw);
+    } else {
+      const auto digest = hasher_.finish();
+      part_sha256_ = hg::crypto::hex(digest.data(), digest.size());
+    }
     if (!segmented) sha256_ = part_sha256_;  // the note's own digest, as v1 sent it
     // The wire copy: this part's duration and digest, and the per-part
     // idempotency key (`<note_id>.<index>`), which the hub checks against the

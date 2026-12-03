@@ -128,6 +128,12 @@ class Uploader {
 
   enum class Phase : uint8_t { Idle, Probing, Hashing, Sending, Reading, Finished };
 
+  // The part's digest, hashed off the loop when the worker is available (see
+  // notes_uploader.cpp): `hash_started_` is once per part, `hash_off_task_`
+  // says this part is the worker's rather than the inline chunk loop's.
+  bool hash_started_ = false;
+  bool hash_off_task_ = false;
+
   Phase phase_ = Phase::Idle;
   Meta meta_;
   std::string path_;
